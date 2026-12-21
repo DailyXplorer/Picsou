@@ -1,0 +1,23 @@
+name: Apple Silicon desktop tests
+on:
+  push:
+    branches: [test/macos-alpha-shell]
+permissions: {contents: read}
+jobs:
+  shell:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - name: Exercise the native shell tests
+        working-directory: desktop/src-tauri
+        run: |
+          test "$(uname -m)" = arm64
+          # Resource discovery needs the folder. The shell tests provide their own fixtures.
+          mkdir -p ../runtime
+          cargo test --release --locked --bin picsou-desktop
