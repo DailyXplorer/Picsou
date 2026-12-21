@@ -452,7 +452,9 @@ The 108 sidecar tests pass in the published image.
   parsed.
 - Scheduled automatic re-authentication. Only the identifier can be remembered. An expired
   session can only be renewed by the user on the LBP tab. The scheduled and MCP
-  syncs report it as `NEEDS_REAUTH` instead.
+  syncs report it as `NEEDS_REAUTH`. Their eligibility check reads session
+  metadata without decrypting the saved identifier. Only interactive status
+  responses need that identifier.
 - Enable Banking adoption/deduplication by IBAN.
 - A multi-replica backend: pending logins and authentication generations are
   process-local, and the `lbp-auth` sidecar keeps the pending Chromium context in

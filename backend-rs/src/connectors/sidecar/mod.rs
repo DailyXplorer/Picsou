@@ -12,6 +12,7 @@ pub mod pending;
 pub mod plans;
 pub mod portfolio;
 pub mod savings;
+pub(crate) mod scheduled;
 pub mod session;
 pub mod template;
 pub mod web;

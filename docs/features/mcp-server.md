@@ -305,6 +305,8 @@ sessions/credentials as the documented side effect of deleting a connection's la
   A pending Louve Invest consent without a grant and a Revolut WebView marker
   before the first successful import both report `NOT_CONNECTED`.
   A revoked Louve grant reports `NEEDS_REAUTH` with the last successful import time.
+  One query reads the member's shared bank session statuses. If it fails,
+  individual bank reads keep the other connections visible.
 - **Status reflects the last recorded result.** `get_sync_status` does not decrypt
   sessions or ask a bank whether they are valid. It can still show `CONNECTED`
   until a sync detects and records an expired Sofidy session or an unreadable

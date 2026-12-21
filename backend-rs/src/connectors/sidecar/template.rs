@@ -20,7 +20,7 @@ use crate::AppState;
 use crate::error::{AppError, AppResult};
 use crate::ledger::members;
 use crate::ledger::prices::PriceNeeds;
-use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SourceSyncResult, SyncStatus};
+use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SourceSyncResult};
 use crate::ledger::sync_values;
 use crate::ledger::valuation;
 
@@ -530,77 +530,14 @@ impl<S: SyncStrategy> SyncTemplate<S> {
         Ok(recovered)
     }
 
-    /// Background imports use the stored session directly. Building a web status can
-    /// decrypt additional fields (such as the masked phone) that a job never needs.
     pub async fn resync_reporting(&self, state: &AppState, member_id: i64) -> SourceSyncResult {
-        let label = self.bank.label();
-        let source = self.bank.source();
-        let result = async {
-            let current = self.find(state, member_id).await?;
-            match current {
-                Some(session) if session.active => {
-                    // queue rechecks under lock in case of a disconnect or a manual import.
-                    self.queue_existing(state, member_id, ImportMode::MemberSync(self.bank))
-                        .await?;
-                    Ok::<_, AppError>(result_of(source, SyncStatus::Queued, ""))
-                }
-                Some(SidecarSession {
-                    last_sync_error: Some(error),
-                    ..
-                }) => {
-                    let outcome = if self.bank.needs_reauth(error) {
-                        SyncStatus::NeedsReauth
-                    } else {
-                        SyncStatus::Failed
-                    };
-                    Ok(result_of(source, outcome, error.as_str()))
-                }
-                _ => Ok(result_of(
-                    source,
-                    SyncStatus::SkippedNotConnected,
-                    "No active session",
-                )),
-            }
-        }
-        .await;
-        match result {
-            Ok(outcome) => outcome,
-            Err(AppError::NotFound(_)) => {
-                result_of(source, SyncStatus::SkippedNotConnected, "Member not found")
-            }
-            Err(AppError::Coded { code, .. }) => {
-                tracing::warn!(
-                    "Could not queue scheduled {label} sync (member={member_id}; code={code})"
-                );
-                let classified = SourceSyncResult::from_sync_exception(source, Some(&code), None);
-                let message = if classified.status == SyncStatus::NeedsReauth {
-                    code
-                } else {
-                    "Sync failed".to_owned()
-                };
-                SourceSyncResult {
-                    message,
-                    ..classified
-                }
-            }
-            Err(AppError::Status { status, .. })
-                if status == http::StatusCode::UNPROCESSABLE_ENTITY =>
-            {
-                result_of(source, SyncStatus::Failed, "Sync failed")
-            }
-            Err(AppError::Internal(detail)) if detail.starts_with("database") => {
-                tracing::error!(
-                    "Database error during scheduled {label} sync (member={member_id})"
-                );
-                result_of(source, SyncStatus::Failed, "Database error")
-            }
-            Err(e) => {
-                tracing::error!(
-                    "{label} scheduled sync failed unexpectedly for member {member_id}: {e}"
-                );
-                result_of(source, SyncStatus::Failed, "Unexpected sync error")
-            }
-        }
+        super::scheduled::report(
+            state,
+            member_id,
+            self.bank,
+            self.queue_existing(state, member_id, ImportMode::MemberSync(self.bank)),
+        )
+        .await
     }
 
     /// Hands a queued job to the bank's executor; a job it refuses is recorded as failed.
@@ -901,13 +838,5 @@ fn kind(error: &JobError) -> &'static str {
         JobError::Sync(_) => "SyncException",
         JobError::Db(_) => "DataAccessException",
         JobError::App(_) => "RuntimeException",
-    }
-}
-
-fn result_of(source: &str, status: SyncStatus, message: &str) -> SourceSyncResult {
-    SourceSyncResult {
-        source: source.to_owned(),
-        status,
-        message: message.to_owned(),
     }
 }

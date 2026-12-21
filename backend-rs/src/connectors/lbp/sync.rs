@@ -25,14 +25,13 @@ use crate::connectors::sidecar::{
 use crate::error::{AppError, AppResult};
 use crate::ledger::accounts::{self, NewAccount};
 use crate::ledger::model::{Account, AccountType, CardNature, NewTransaction};
-use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SourceSyncResult, SyncStatus};
+use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SourceSyncResult};
 use crate::ledger::sync_values::{clean, java_is_blank, limit};
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::ledger::{members, transactions};
 
 const BANK: SidecarBank = SidecarBank::Lbp;
 pub const PROVIDER: &str = "La Banque Postale";
-const SOURCE: &str = BANK.source();
 const EXTERNAL_ID_PREFIX: &str = "lbp_";
 const MAX_EXTERNAL_ID_LENGTH: usize = 100;
 const MAX_UNSUPPORTED: usize = 100;
@@ -601,6 +600,15 @@ struct SyncJob {
 
 /// Queues an import of the stored session; one already in flight is left alone.
 pub async fn queue_sync(state: &AppState, member_id: i64) -> AppResult<SessionStatusResponse> {
+    match queue_existing(state, member_id).await? {
+        Some(current) => Ok(to_status(state, &current)),
+        None => get_status(state, member_id).await,
+    }
+}
+
+// Only interactive callers need the saved identifier. Preserve their existing
+// in-flight snapshot, or read the latest status after submitting a new job.
+async fn queue_existing(state: &AppState, member_id: i64) -> AppResult<Option<LbpSession>> {
     let mut tx = state.db.begin().await?;
     let mut current = session::find_by_member_for_update(&mut tx, member_id)
         .await?
@@ -618,7 +626,7 @@ pub async fn queue_sync(state: &AppState, member_id: i64) -> AppResult<SessionSt
         .into());
     }
     if current.is_sync_in_flight() {
-        return Ok(to_status(state, &current));
+        return Ok(Some(current));
     }
     let now = state.clock.now();
     let Ok(plain_state) = state.crypto.decrypt(&current.session_state) else {
@@ -649,7 +657,7 @@ pub async fn queue_sync(state: &AppState, member_id: i64) -> AppResult<SessionSt
         },
     )
     .await?;
-    get_status(state, member_id).await
+    Ok(None)
 }
 
 async fn submit(state: &AppState, job: SyncJob) -> AppResult<()> {
@@ -1245,55 +1253,12 @@ pub async fn recover_interrupted_syncs(state: &AppState) -> sqlx::Result<u64> {
     Ok(recovered)
 }
 
-/// MemberSyncService.lbpResyncReporting, for the daily scheduler (track T8): an active session is
-/// queued, an inactive one is reported and never retried.
 pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncResult {
-    let result = |status, message: &str| SourceSyncResult {
-        source: SOURCE.to_owned(),
-        status,
-        message: message.to_owned(),
-    };
-    let outcome = async {
-        let status = get_status(state, member_id).await?;
-        if !status.is_active {
-            return Ok(match status.last_sync_error {
-                Some(code) if BANK.needs_reauth(code) => {
-                    result(SyncStatus::NeedsReauth, code.as_str())
-                }
-                Some(code) => result(SyncStatus::Failed, code.as_str()),
-                None => result(SyncStatus::SkippedNotConnected, "No active session"),
-            });
-        }
-        queue_sync(state, member_id).await?;
-        Ok::<_, AppError>(result(SyncStatus::Queued, ""))
-    }
-    .await;
-    match outcome {
-        Ok(outcome) => outcome,
-        Err(AppError::Internal(detail)) if detail.starts_with("database") => {
-            tracing::error!(
-                "Database error during scheduled La Banque Postale sync (member={member_id})"
-            );
-            result(SyncStatus::Failed, "Database error")
-        }
-        Err(AppError::Coded { code, detail, .. }) => {
-            tracing::warn!(
-                "Could not queue scheduled La Banque Postale sync (member={member_id}; code={code})"
-            );
-            let classified =
-                SourceSyncResult::from_sync_exception(SOURCE, Some(&code), Some(&detail));
-            let message = if classified.status == SyncStatus::NeedsReauth {
-                code
-            } else {
-                "Sync failed".to_owned()
-            };
-            result(classified.status, &message)
-        }
-        Err(e) => {
-            tracing::error!(
-                "La Banque Postale scheduled sync failed unexpectedly for member {member_id}: {e}"
-            );
-            result(SyncStatus::Failed, "Unexpected sync error")
-        }
-    }
+    crate::connectors::sidecar::scheduled::report(
+        state,
+        member_id,
+        BANK,
+        queue_existing(state, member_id),
+    )
+    .await
 }

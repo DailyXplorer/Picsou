@@ -23,10 +23,15 @@ sets the order of imports and the narrowest trigger allowed to run each one.
 source needs an explicit scheduling decision, an import handler and a status
 reader. The Enable Banking retry shares its primary step's connections.
 
-`SyncTemplate` reads the stored session for the member and queues the usual
-import when active. Each strategy still owns the provider calls and any
-previously authorised renewal. A failure to start a queued worker goes through
-the same failure handler as a failed import.
+The [scheduled import handler](../../backend-rs/src/connectors/sidecar/scheduled.rs)
+uses the same session metadata for `SyncTemplate` banks and La Banque Postale.
+It reads the member's current status right before each decision. Inactive
+sessions report their last error or a missing connection. An existing job
+covers this run even if it finishes before a second request reaches the queue.
+Each queue still checks the active session under lock before submitting work.
+Each strategy owns provider calls and any previously authorised renewal.
+A failure to start a queued worker goes through the same failure handler as
+a failed import.
 
 In a member sync, a strategy can wrap one repeatable read of the stored
 session in `SyncJob::read_snapshot`. After a transport failure marked transient,
@@ -112,6 +117,12 @@ Review each connector before adding it to the shared list.
 This keeps custom response shapes available, but a job needs neither the web
 login capabilities nor the member's masked identifier. Reading those values
 also adds work and more places for a new connector to diverge.
+
+### Use one snapshot for the whole run
+
+The read-only status tool can batch the shared table. A member sync may
+wait on earlier imports while the member disconnects or starts another job.
+It reads each bank's eligibility when it reaches that bank.
 
 ## Reasoning
 

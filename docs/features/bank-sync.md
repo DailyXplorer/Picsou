@@ -464,6 +464,9 @@ handler in `ConnectorSidecars`. Add a supported source to the
 [member sync plan](../../backend-rs/src/sync/member_sync/plan.rs) with its
 narrowest allowed trigger. Choose `Full` to keep it out of scoped tools.
 Use `template().resync_reporting(state, member_id)` for a standard stored session.
+The shared handler checks the active flag, job state and declared errors before
+polling the queue future. It also handles La Banque Postale's separate session
+table. An import already queued or running covers the current request.
 The [scheduler](scheduler-catch-up.md) and MCP status reader use that order.
 Check the source's behaviour with an active, pending and expired session before
 enabling background imports.

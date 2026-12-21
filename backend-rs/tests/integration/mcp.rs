@@ -1830,6 +1830,90 @@ async fn profit_and_loss_is_zero_by_default_when_no_account_holds_positions() {
 }
 
 #[tokio::test]
+async fn broker_sync_recognises_work_in_flight_in_both_session_tables() {
+    let app = TestApp::builder()
+        .with_admin()
+        .env("MCP_PROTOCOL", "STREAMABLE")
+        .spawn()
+        .await;
+    let (uid, mid) = app.create_member("in-flight", "pass12345678").await;
+    let other = app.create_managed_member("Other").await;
+    let key = app
+        .create_access_key(uid, &["sync:read", "sync:trigger"])
+        .await;
+    let (mcp, _) = StreamableClient::connect(&app, &key, "2025-11-25").await;
+    // Neither joining a job nor reading its status needs a decryptable secret.
+    picsou::db::query(
+        "INSERT INTO sidecar_session (bank, member_id, session_state, is_active, sync_status) \
+         VALUES ('BNP', $1, 'private-state', true, 'QUEUED'), ('SOFIDY', $2, 'other-state', true, 'RUNNING')",
+    )
+    .bind(mid)
+    .bind(other)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    picsou::db::query(
+        "INSERT INTO lbp_session (member_id, session_state, encrypted_identifier, is_active, sync_status) \
+         VALUES ($1, 'private-state', 'private-identifier', true, 'RUNNING')",
+    )
+    .bind(mid)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let before = mcp.call_tool_ok(2, "get_sync_status", json!({})).await;
+    assert!(before.contains("bnp: QUEUED"));
+    assert!(before.contains("lbp: RUNNING"));
+    assert!(before.contains("sofidy: NOT_CONNECTED"));
+    let result = mcp.call_tool_ok(3, "trigger_broker_sync", json!({})).await;
+    for source in ["bnp", "lbp"] {
+        assert!(
+            result.contains(&format!("{source}: QUEUED — Import already in progress")),
+            "{result}"
+        );
+    }
+    assert!(result.contains("sofidy: SKIPPED_NOT_CONNECTED"));
+    assert!(!result.contains("private-"));
+    assert!(!before.contains("private-"));
+    assert_eq!(
+        before,
+        mcp.call_tool_ok(4, "get_sync_status", json!({})).await
+    );
+}
+
+#[tokio::test]
+async fn one_unreadable_bank_does_not_hide_the_other_session_statuses() {
+    let app = TestApp::builder()
+        .with_admin()
+        .env("MCP_PROTOCOL", "STREAMABLE")
+        .spawn()
+        .await;
+    let (uid, mid) = app.create_member("bank-status", "pass12345678").await;
+    let key = app.create_access_key(uid, &["sync:read"]).await;
+    let (mcp, _) = StreamableClient::connect(&app, &key, "2025-11-25").await;
+    picsou::db::query(
+        "INSERT INTO sidecar_session (bank, member_id, session_state, is_active, sync_status, last_sync_error) \
+         VALUES ('BNP', $1, 'state', false, 'FAILED', 'SESSION_EXPIRED'), \
+                ('SOFIDY', $1, 'state', false, 'FAILED', 'SESSION_EXPIRED')",
+    )
+    .bind(mid)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    // Simulate a reader encountering a newer code, without changing any constraints.
+    for sql in [
+        "ALTER TABLE sidecar_session RENAME TO original_sessions",
+        "CREATE VIEW sidecar_session AS SELECT bank, member_id, is_active, sync_status, last_successful_sync_at, \
+         CASE WHEN bank = 'BNP' THEN 'private-detail' ELSE last_sync_error END AS last_sync_error FROM original_sessions",
+    ] {
+        picsou::db::query(sql).execute(&app.state.db).await.unwrap();
+    }
+    let status = mcp.call_tool_ok(2, "get_sync_status", json!({})).await;
+    assert!(status.contains("bnp: FAILED lastSync=none reauth=false — status unreadable"));
+    assert!(status.contains("sofidy: NEEDS_REAUTH"));
+    assert!(!status.contains("private-detail"));
+}
+
+#[tokio::test]
 async fn sync_status_follows_the_plan_and_only_reports_confirmed_member_connections() {
     let app = TestApp::builder()
         .with_admin()

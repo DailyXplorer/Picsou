@@ -1,21 +1,33 @@
 //! SyncStatusService: read-only status summary of all connections `MemberSyncService` would touch.
-//! Each reader runs independently on the pool so a failure in one never hides the rest or leaks
-//! secrets/DB errors.
+//! A failed reader must not hide other connections or expose database errors.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 
 use crate::AppState;
 use crate::ledger::sidecar::SidecarBank;
+use crate::ledger::sidecar::session::{self, SessionSummary, SidecarSyncStatus};
 use crate::sync::member_sync::{Connector, PLAN, Source};
 
 pub async fn describe(state: &AppState, member_id: i64) -> String {
     let mut lines = Vec::new();
+    // Batch the common table. If a single row fails to decode, fall back
+    // to independent readers so only that bank reports an unreadable status.
+    let mut shared = session::shared(&state.db, member_id).await;
     for &(source, _) in PLAN {
         let status = match source {
             Source::Direct(Connector::Revolut) => revolut(state, member_id).await,
             Source::Direct(Connector::Degiro) => degiro(state, member_id).await,
-            Source::Direct(Connector::Bank(SidecarBank::Lbp)) => lbp_broker(state, member_id).await,
-            Source::Direct(Connector::Bank(bank)) => sidecar_broker(state, bank, member_id).await,
+            Source::Direct(Connector::Bank(bank)) => {
+                let row = match &mut shared {
+                    Ok(rows) if bank.stored_in_sidecar_session() => Ok(rows.remove(&bank)),
+                    _ => session::find(&state.db, member_id, bank).await,
+                };
+                row.map(|row| {
+                    row.map(|session| broker(bank, session))
+                        .into_iter()
+                        .collect()
+                })
+            }
             Source::EnableBanking => banking(state, member_id).await,
             // A retry uses the very same requisitions, not a second connection.
             Source::EnableBankingRetry => continue,
@@ -81,7 +93,6 @@ type RequisitionRow = (
     Option<String>,
     Option<DateTime<Utc>>,
 );
-type BrokerSessionRow = (bool, String, Option<DateTime<Utc>>, Option<String>);
 
 async fn banking(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<RequisitionRow> = crate::db::query_as(
@@ -119,51 +130,6 @@ async fn banking(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::
             },
         )
         .collect())
-}
-
-async fn sidecar_broker(
-    state: &AppState,
-    bank: SidecarBank,
-    member_id: i64,
-) -> Result<Vec<String>, sqlx::Error> {
-    let row: Option<BrokerSessionRow> = crate::db::query_as(
-        "SELECT is_active, sync_status, last_successful_sync_at, last_sync_error \
-         FROM sidecar_session WHERE bank = $1 AND member_id = $2",
-    )
-    .bind(bank.as_str())
-    .bind(member_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((active, sync_status, succeeded, error)) = row else {
-        return Ok(vec![broker(bank, false, "IDLE", None, None)]);
-    };
-    Ok(vec![broker(
-        bank,
-        active,
-        &sync_status,
-        succeeded,
-        error.as_deref(),
-    )])
-}
-
-async fn lbp_broker(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Error> {
-    let row: Option<BrokerSessionRow> = crate::db::query_as(
-        "SELECT is_active, sync_status, last_successful_sync_at, last_sync_error \
-         FROM lbp_session WHERE member_id = $1",
-    )
-    .bind(member_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((active, sync_status, succeeded, error)) = row else {
-        return Ok(vec![broker(SidecarBank::Lbp, false, "IDLE", None, None)]);
-    };
-    Ok(vec![broker(
-        SidecarBank::Lbp,
-        active,
-        &sync_status,
-        succeeded,
-        error.as_deref(),
-    )])
 }
 
 async fn ibkr(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Error> {
@@ -362,30 +328,26 @@ async fn degiro(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::E
         .collect())
 }
 
-fn broker(
-    bank: SidecarBank,
-    active: bool,
-    sync_status: &str,
-    succeeded: Option<DateTime<Utc>>,
-    error_name: Option<&str>,
-) -> String {
-    let reauth = bank
-        .parse(error_name)
-        .is_some_and(|error| bank.needs_reauth(error));
+fn broker(bank: SidecarBank, session: SessionSummary) -> String {
+    let reauth = session.error.is_some_and(|code| bank.needs_reauth(code));
     let status = if reauth {
         "NEEDS_REAUTH"
-    } else if !active && error_name.is_none() {
+    } else if !session.active && session.error.is_none() {
         "NOT_CONNECTED"
-    } else if sync_status == "FAILED" {
-        "FAILED"
-    } else if sync_status == "QUEUED" || sync_status == "RUNNING" {
-        sync_status
-    } else if !active {
+    } else if session.status == SidecarSyncStatus::Failed || session.status.in_flight() {
+        session.status.as_str()
+    } else if !session.active {
         "NOT_CONNECTED"
     } else {
         "CONNECTED"
     };
-    line(bank.source(), status, succeeded, reauth, error_name)
+    line(
+        bank.source(),
+        status,
+        session.succeeded,
+        reauth,
+        session.error.map(|code| code.as_str()),
+    )
 }
 
 fn reauth_text(value: Option<&str>) -> bool {

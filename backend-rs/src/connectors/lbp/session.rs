@@ -94,10 +94,7 @@ fn refused(message: &str) -> AppError {
 
 impl LbpSession {
     pub fn is_sync_in_flight(&self) -> bool {
-        matches!(
-            self.sync_status,
-            SidecarSyncStatus::Queued | SidecarSyncStatus::Running
-        )
+        self.sync_status.in_flight()
     }
 
     pub fn mark_queued(&mut self) -> AppResult<()> {

@@ -2,58 +2,14 @@
 //! `sidecar_session`, with the state of its last sync.
 
 use std::fmt;
-use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 
 use crate::db::{self, DbExec, DbFromRow};
 use crate::error::{AppError, AppResult};
 use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode};
 
-/// SidecarSyncStatus: the lifecycle of one sync, stored in `sync_status`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum SidecarSyncStatus {
-    Idle,
-    Queued,
-    Running,
-    Success,
-    Failed,
-}
-
-impl SidecarSyncStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "IDLE",
-            Self::Queued => "QUEUED",
-            Self::Running => "RUNNING",
-            Self::Success => "SUCCESS",
-            Self::Failed => "FAILED",
-        }
-    }
-}
-
-impl fmt::Display for SidecarSyncStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for SidecarSyncStatus {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(match value {
-            "IDLE" => Self::Idle,
-            "QUEUED" => Self::Queued,
-            "RUNNING" => Self::Running,
-            "SUCCESS" => Self::Success,
-            "FAILED" => Self::Failed,
-            other => return Err(format!("unknown sync status {other}")),
-        })
-    }
-}
+pub use crate::ledger::sidecar::session::SidecarSyncStatus;
 
 #[derive(DbFromRow)]
 struct Row {
@@ -168,10 +124,7 @@ impl SidecarSession {
     }
 
     pub fn is_sync_in_flight(&self) -> bool {
-        matches!(
-            self.sync_status,
-            SidecarSyncStatus::Queued | SidecarSyncStatus::Running
-        )
+        self.sync_status.in_flight()
     }
 
     pub fn update_session_state(&mut self, encrypted_state: String, validated_at: DateTime<Utc>) {

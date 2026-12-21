@@ -2,6 +2,8 @@
 //! the banks that speak the strict `{"detail": "<CODE>"}` contract, the common transaction shape
 //! and the per-source sync outcome.
 
+pub(crate) mod session;
+
 use std::fmt;
 use std::str::FromStr;
 

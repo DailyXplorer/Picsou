@@ -37,6 +37,10 @@ signs in again. The optional startup job follows the same rules. A queued import
 asynchronously. Check the connector's final status before treating a run as
 successful.
 
+For banks that use the shared queue policy, `QUEUED` with the message
+`Import already in progress` means an existing job covers this run. The
+member can check its current state with `get_sync_status`.
+
 If a worker cannot move a queued session to running, the shared queue tries to
 record a retryable failure on that same session. A later slot or a manual sync
 can then try again. A persistent database outage can still prevent that write.
