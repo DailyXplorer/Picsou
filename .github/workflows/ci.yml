@@ -68,7 +68,9 @@ jobs:
             # A change in *workflows or services/base selects every sidecar,
             # one under services/<name>-auth only that one (sidecars.py --select).
             sidecar: [*workflows, 'services/base/**', 'services/*-auth/**']
-            compose-sidecar-build: [*workflows, 'services/**', 'docker/docker-compose.yml', 'docker/compose.sqlite.yml']
+            compose-sidecar-build: [*workflows, 'services/**', 'docker/docker-compose.yml', 'docker/compose.sqlite.yml',
+                                    'docker/picsou', 'docker/compose.browser.yml', 'docker/Dockerfile.browser',
+                                    'docker/browser.*', 'docker/tests/browser_probe.py', 'docker/tests/test_deploy_single.py']
             # The shell links the backend: Linux verifies that on every backend PR, while
             # Windows and macOS run on PRs only when desktop, its Python/Playwright pins or
             # the shared sidecar libraries bundled on desktop change (and on every push to main).
@@ -742,6 +744,12 @@ jobs:
           docker compose -f docker/docker-compose.yml run --rm --no-deps
           --entrypoint python tr-auth
           -c "import os, playwright; assert os.environ['PLAYWRIGHT_BROWSERS_PATH'] == '/opt/playwright-browsers'"
+      - name: Verify the shared Chromium service with the local base
+        env: {PICSOU_BROWSER_TEST_IMAGE: 'picsou-browser:test'}
+        run: |
+          docker build --builder default -f docker/Dockerfile.browser -t picsou-browser:test .
+          python3 -m pip install pytest
+          python3 -m pytest -q docker/tests/test_deploy_single.py::test_shared_browser_only_serves_the_selected_connectors
       - name: Tear down without a profile
         run: docker compose -f docker/docker-compose.yml down --volumes --remove-orphans
 

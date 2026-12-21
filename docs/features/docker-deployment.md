@@ -235,6 +235,7 @@ Keep the same setting for subsequent commands.
 | Command | Effect |
 |---|---|
 | `./docker/picsou list` | Show built-in, selected and available connectors. |
+| `./docker/picsou add caisse-epargne banque-populaire amundi` | Start all three connectors in one optional Chromium service on a new install. |
 | `./docker/picsou add bnp revolut` | Start both browser services alongside the main app. Sign in separately in Picsou. |
 | `./docker/picsou remove bnp` | Stop and remove the BNP service. Its imported accounts and the other connectors remain. |
 | `./docker/picsou stop` | Remove the project's containers and networks while keeping named volumes. |
@@ -254,6 +255,46 @@ the desired selection in place so you can retry with `./docker/picsou up`.
 Use the original instructions for an existing Compose installation. Switching
 projects does not copy a PostgreSQL or SQLite database.
 
+#### Shared Chromium service
+
+New launcher installations run one app container, plus one `browser` container
+when you enable any combination of `amundi`, `banque-populaire`, `bourse-direct`,
+`caisse-epargne`, `corum`, `fortuneo`, `lbp` and `tr`. Each selected bank runs as
+its own Unix user and starts Chromium only when its connector requests it.
+BNP, Revolut, Bricks, La Première Brique and American Express each retain a
+separate service. The manual Compose and Helm deployments are unchanged.
+
+Finish signing in before changing the Chromium selection. Adding or removing
+a Chromium bank recreates the shared service, interrupting any logins in
+progress across that group. Imported data and saved sessions stay in Picsou.
+Removing the last Chromium bank removes the service. An unexpected worker
+exit restarts the entire group. The group shares a 2 GiB limit and a network
+namespace. For independent containers, set `PICSOU_BROWSER_MODE=dedicated`
+on the first launch.
+
+The launcher remembers the mode. Older installations keep their dedicated
+containers. To switch modes without changing the app volume or key, run
+the following commands in the same project. Use `dedicated` to switch back.
+
+```bash
+./docker/picsou stop
+PICSOU_BROWSER_MODE=shared ./docker/picsou up
+```
+
+Keep the checkout and browser image on the same release. The service refuses
+to start if the bank routes differ. After updating the checkout, pull
+`ghcr.io/cloeille/picsou-finance/browser:latest` if you use the published
+service. To try a local build, keep the exported variable for all commands.
+
+```bash
+docker build --target chromium -t picsou-sidecar-chromium services/base
+export PICSOU_BROWSER_IMAGE=picsou-local:browser
+docker build -f docker/Dockerfile.browser -t "$PICSOU_BROWSER_IMAGE" .
+./docker/picsou add caisse-epargne banque-populaire
+```
+
+#### App image
+
 For a local build, use a separate image tag and keep the exported variable for
 every launcher command in that shell.
 
@@ -267,7 +308,7 @@ To update the published app, back up the volume first, pull the new image with
 `docker pull ghcr.io/cloeille/picsou-finance:latest` and run `./docker/picsou up`
 with `PICSOU_SINGLE_IMAGE` unset. Check release compatibility for the selected
 bank images. The [design decision](../decisions/2026-12-21-single-container.md)
-explains why browser processes have their own containers.
+explains how the launcher separates browser processes from the app.
 
 ### Opt-in connectors — Compose profiles
 

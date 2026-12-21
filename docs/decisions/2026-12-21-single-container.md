@@ -18,6 +18,19 @@ Docker image, PostgreSQL, manual SQLite and Helm entry points compatible.
 The host operator chooses the optional services. A member separately authorises
 the bank connection in Picsou.
 
+For new personal installations, group the stateless Chromium connectors in
+one optional service. Keep the [shared image](./2026-10-21-shared-sidecar-base-image.md)
+and one non-root Unix identity per bank. Each worker loads its original API in
+a separate interpreter. No browser process, pending challenge store or profile
+is pooled across banks. The app talks to a fixed port per bank on a private
+Compose network. The supervisor reserves every port before starting workers,
+including inactive ports. A worker only inherits its own socket.
+
+The supervisor runs as root with SETUID, SETGID and KILL to assign identities
+and stop the workers. It has no HTTP API. The workers have no effective Linux
+capabilities. The container has a read-only filesystem and a temporary directory
+per worker. Keep Firefox, interactive displays and persistent profiles separate.
+
 A direct bank can declare a search term in the connector catalog. The consent
 flow uses the selected country and institution from Enable Banking. The member
 initiates the search and chooses whether to authorise access. Never silently
@@ -43,6 +56,12 @@ boundary with the database and application keys.
 An in-app switch would be convenient. It would also require a privileged
 control path from a network-facing application to the host.
 
+### Share a running Chromium process
+
+This would save some startup cost. It would put multiple banks in the same
+unsandboxed process under one identity. Separate workers also keep process-local
+login state specific to each bank, including the two BPCE connectors.
+
 ## Reasoning
 
 Compose already describes the networks, volumes and runtime limits. The launcher
@@ -52,12 +71,19 @@ authorised session. A bank may require the member again at any time.
 
 ## Trade-offs accepted
 
-Each optional browser connector adds a service. Enabling one requires shell
-access on the host. A bank consent may cover fewer products than direct login.
+Grouped workers share the container, network namespace, memory limit and
+restart cycle. A worker exit or a selection change interrupts all pending
+logins in that service. Dedicated containers remain available for independent
+limits and lifecycle. Enabling banks requires shell access on the host.
+A bank consent may cover fewer products than direct login.
 
 ## Consequences
 
 The launcher starts a fresh installation. Moving an existing installation
 requires an explicit data transfer. The [deployment note](../features/docker-deployment.md)
 lists the commands and storage locations. New browser services need an individual
-Compose profile, a working connector and synthetic tests.
+Compose profile, a working connector and synthetic tests. Adding a compatible
+Chromium bank also requires its runtime files in `docker/Dockerfile.browser`
+and its route in `docker/browser.env`. Keep existing ports stable. CI exercises
+all Chromium connectors together. The service refuses a route table different
+from the one packaged in its image.

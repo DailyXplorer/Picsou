@@ -1,0 +1,39 @@
+# Only the personal SQLite launcher uses this overlay. The app keeps stable
+# routes when banks change, so adding a worker never restarts the database.
+services:
+  app:
+    env_file:
+      - browser.env
+    networks:
+      browser-api:
+
+  browser:
+    image: ${PICSOU_BROWSER_IMAGE:-ghcr.io/cloeille/picsou-finance/browser:latest}
+    profiles: ["browser"]
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev,size=512m
+    mem_limit: 2g
+    cap_drop: ["ALL"]
+    # Only the supervisor needs to assign and signal distinct worker IDs.
+    cap_add: ["SETUID", "SETGID", "KILL"]
+    security_opt: ["no-new-privileges:true"]
+    # Refuse to start if a local checkout and a cached image disagree.
+    env_file:
+      - browser.env
+    environment:
+      APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
+      PICSOU_BROWSER_BANKS: ${PICSOU_BROWSER_BANKS:-}
+      CE_LOG_PRODUCT_DETAILS: ${CE_LOG_PRODUCT_DETAILS:-}
+      LBP_EXTRA_CDN_HOSTS: ${LBP_EXTRA_CDN_HOSTS:-}
+    networks:
+      - browser-api
+      - browser-egress
+
+networks:
+  browser-api:
+    internal: true
+  browser-egress:
+    driver: bridge

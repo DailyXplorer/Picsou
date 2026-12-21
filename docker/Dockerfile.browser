@@ -1,0 +1,18 @@
+# Include only the stateless Chromium connectors. The supervisor starts no
+# worker until the operator explicitly selects that bank.
+ARG SIDECAR_BASE=picsou-sidecar-chromium
+FROM ${SIDECAR_BASE}
+
+COPY docker/browser.py docker/browser.env /app/
+COPY services/amundi-auth/main.py services/amundi-auth/positions_parser.py /app/amundi/
+COPY services/banque-populaire-auth/main.py /app/banque-populaire/
+COPY services/bourse-direct-auth/main.py services/bourse-direct-auth/portfolio_parser.py /app/bourse-direct/
+COPY services/caisse-epargne-auth/main.py /app/caisse-epargne/
+COPY services/corum-auth/main.py services/corum-auth/positions_parser.py services/corum-auth/life_parser.py /app/corum/
+COPY services/fortuneo-auth/main.py services/fortuneo-auth/fortuneo_parser.py /app/fortuneo/
+COPY services/lbp-auth/main.py services/lbp-auth/bank.py services/lbp-auth/parsers.py /app/lbp/
+COPY services/tr-auth/main.py /app/tr/
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+    CMD ["python", "-I", "/app/browser.py", "health"]
+CMD ["python", "-I", "/app/browser.py"]

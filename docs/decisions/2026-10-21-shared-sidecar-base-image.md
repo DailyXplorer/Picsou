@@ -5,6 +5,7 @@
 > Amended: 2026-10-31 — shared Camoufox target for AMEX and Revolut (#330).
 > Amended: 2026-11-01 — Playwright 1.64.1 for both browser targets (#386).
 > Amended: 2026-11-25 — Camoufox requirements moved to `services/base/targets/camoufox/requirements.txt` with its own Dependabot `pip` entry ignoring `playwright >= 1.65` while Chromium follows upstream.
+> Amended: 2026-12-21 — the [personal SQLite launcher](./2026-12-21-single-container.md) can group stateless Chromium workers under separate Unix identities in one container.
 
 ## Context
 
@@ -93,7 +94,7 @@ ARM64 and on AMD64, using offline HTML; this does not verify bank login compatib
 ## Reasoning
 
 The saving and the security benefit come from the same thing: one set of layers
-and one pin set. The isolation stays as it is: one container, one Unix user and
+and one pin set. Dedicated deployments retain one container, one Unix user and
 one network policy per bank.
 
 ## Trade-offs accepted

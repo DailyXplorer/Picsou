@@ -4,7 +4,7 @@ CI and publishing read the connector list from here, so adding a connector touch
 no workflow file.
 
   sidecars.py                  JSON list of {"service", "base"}, one per sidecar
-  sidecars.py --publish        docker.yml's build matrix: the app image, the demo frontend, then every sidecar
+  sidecars.py --publish        docker.yml's build matrix: the app, demo, browser and individual sidecars
   sidecars.py --select         ci.yml: writes `jobs` (the path filters that matched, $CHANGES,
                                without `sidecar` when no sidecar leg is left) and `matrix`
                                (affected services grouped by base and native architecture) to
@@ -46,7 +46,15 @@ def publish_matrix(repository):
         "dockerfile": "docker/Dockerfile.demo",
         "versioned": True,
     }
-    return [app, demo] + [
+    browser = {
+        "name": "browser",
+        "image": f"{repository}/browser",
+        "context": ".",
+        "dockerfile": "docker/Dockerfile.browser",
+        "base": "chromium",
+        "versioned": False,
+    }
+    return [app, demo, browser] + [
         {
             "name": sidecar["service"],
             "image": f"{repository}/{sidecar['service']}",

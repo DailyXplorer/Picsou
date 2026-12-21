@@ -8,11 +8,12 @@ state=secrets/single.env
 project=${PICSOU_SINGLE_PROJECT:-picsou-single}
 export PICSOU_HTTP_BIND=${PICSOU_HTTP_BIND:-127.0.0.1:8080}
 export PICSOU_APP_ENV_FILE=.env.single.local APP_NATIVE_SIDECARS=true
-unset COMPOSE_PROFILES APP_SIDECAR_API_KEY
+unset COMPOSE_PROFILES APP_SIDECAR_API_KEY PICSOU_BROWSER_BANKS
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+files=(-f compose.sqlite.yml)
 compose() {
-    docker compose -p "$project" --env-file "$env_file" -f compose.sqlite.yml "$@"
+    docker compose -p "$project" --env-file "$env_file" "${files[@]}" "$@"
 }
 env_file=/dev/null
 action=${1:-up}
@@ -45,7 +46,30 @@ mkdir -p secrets
 # Never let two invocations choose different keys for the same project.
 mkdir secrets/single.lock 2>/dev/null || fail "Another Picsou command holds secrets/single.lock."
 trap 'rm -f secrets/single.lock/next; rmdir secrets/single.lock' EXIT
-if [[ -f $state ]]; then env_file=$state; fi
+mode=${PICSOU_BROWSER_MODE:-shared}
+shared=
+if [[ -f $state ]]; then
+    env_file=$state
+    # Older installs already have dedicated services. Never silently change
+    # their isolation or leave a second copy of a connector running.
+    previous=$(sed -n 's/^PICSOU_BROWSER_MODE=//p' "$state")
+    previous=${previous:-dedicated}
+    if [[ $action == up && $mode != "$previous" && -n ${PICSOU_BROWSER_MODE:-} ]]; then
+        existing=$(compose --profile '*' ps -aq)
+        [[ -z $existing ]] || fail "Run ./docker/picsou stop before changing the browser mode."
+    else
+        mode=$previous
+    fi
+fi
+case "$mode" in
+    shared)
+        files+=(-f compose.browser.yml)
+        shared=$(sed -n 's/_AUTH_URL=.*//p' browser.env | tr '[:upper:]_' '[:lower:]-')
+        ;;
+    dedicated) ;;
+    *) fail "PICSOU_BROWSER_MODE must be shared or dedicated." ;;
+esac
+is_shared() { grep -Fxq -- "$1" <<< "$shared"; }
 if [[ $action == stop ]]; then
     compose --profile '*' down
     exit 0
@@ -62,6 +86,7 @@ else
     profiles=
 fi
 
+removed_shared=false
 if [[ $action == add ]]; then
     for bank in "$@"; do
         if [[ " $native " == *" $bank "* ]]; then continue; fi
@@ -72,7 +97,11 @@ elif [[ $action == remove ]]; then
         if [[ ,$profiles, == *,"$bank",* ]]; then
             # Compose leaves services outside the selected profiles running.
             # Remove only this service and retain its named profile volume.
-            compose --profile "$bank" rm --stop --force "$bank-auth"
+            if is_shared "$bank"; then
+                removed_shared=true
+            else
+                compose --profile "$bank" rm --stop --force "$bank-auth"
+            fi
             profiles=,$profiles,
             profiles=${profiles/,$bank,/,}
             profiles=${profiles#,}
@@ -81,8 +110,42 @@ elif [[ $action == remove ]]; then
     done
 fi
 
+# Keep the selection human-readable. Compose sees only dedicated profiles
+# and one browser profile, even when several Chromium banks are enabled.
+COMPOSE_PROFILES=
+PICSOU_BROWSER_BANKS=
+IFS=, read -ra banks <<< "$profiles"
+for bank in "${banks[@]}"; do
+    grep -Fxq -- "$bank" <<< "$available" || fail "Invalid bank in $state."
+    if is_shared "$bank"; then
+        PICSOU_BROWSER_BANKS=${PICSOU_BROWSER_BANKS:+$PICSOU_BROWSER_BANKS,}$bank
+    else
+        COMPOSE_PROFILES=${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}$bank
+    fi
+done
+if [[ -n $PICSOU_BROWSER_BANKS ]]; then
+    COMPOSE_PROFILES=${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}browser
+fi
+export COMPOSE_PROFILES PICSOU_BROWSER_BANKS
+
+# Removing a bank from a stopped installation must not start any container.
+if $removed_shared; then
+    if [[ -z $PICSOU_BROWSER_BANKS ]]; then
+        compose --profile browser rm --stop --force browser
+    else
+        running=$(compose ps -q browser)
+        if [[ -n $running ]]; then
+            compose up -d --no-build --no-deps --wait browser
+        else
+            # A stopped container would still remember the removed bank.
+            compose rm --force browser
+        fi
+    fi
+fi
+
 # Persist the desired selection before pulling images so a plain up can retry.
-printf 'APP_SIDECAR_API_KEY=%s\nCOMPOSE_PROFILES=%s\n' "$key" "$profiles" > secrets/single.lock/next
+printf 'APP_SIDECAR_API_KEY=%s\nCOMPOSE_PROFILES=%s\nPICSOU_BROWSER_MODE=%s\n' \
+    "$key" "$profiles" "$mode" > secrets/single.lock/next
 mv secrets/single.lock/next "$state"
 env_file=$state
 if [[ $action != remove ]]; then

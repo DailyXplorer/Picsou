@@ -292,6 +292,20 @@ class SidecarWorkflowInventoryTest(unittest.TestCase):
         dev_ports = [dev.rsplit(":", 1)[1] for _, _, dev in urls.values()]
         self.assertEqual(len(dev_ports), len(set(dev_ports)), "dev ports must not collide")
 
+    def test_shared_browser_publishes_the_chromium_routes_used_by_the_app(self):
+        chromium = {item["service"] for item in _inventory() if item["base"] == "chromium"}
+        rows = [line.split("\t") for line in SIDECAR_URLS.read_text().splitlines()
+                if line and not line.startswith("#")]
+        expected = {f"{key}={dev.replace('127.0.0.1', 'browser')}"
+                    for service, key, _, dev in rows if service in chromium}
+        self.assertEqual(len(expected), len(chromium))
+        self.assertCountEqual((ROOT / "docker/browser.env").read_text().splitlines(), expected)
+        matrix = json.loads(_sidecars("--publish", env={"GITHUB_REPOSITORY": "o/r"}))
+        self.assertEqual([item for item in matrix if item["name"] == "browser"], [{
+            "name": "browser", "image": "o/r/browser", "context": ".",
+            "dockerfile": "docker/Dockerfile.browser", "base": "chromium", "versioned": False,
+        }])
+
     def test_amex_sidecar_uses_an_init_process(self):
         self.assertIs(_load(DOCKER_COMPOSE)["services"]["amex-auth"]["init"], True)
 
