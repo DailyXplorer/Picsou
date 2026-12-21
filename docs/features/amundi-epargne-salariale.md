@@ -1,6 +1,6 @@
 # Feature: Amundi Épargne Salariale sync
 
-> Last updated: 2026-08-24
+> Last updated: 2026-12-21
 
 ## Context
 
@@ -19,9 +19,13 @@ units, unit value and valuation. It is unofficial, read-only, and fails closed.
 Authentication is interactive and cannot be otherwise: Amundi runs an anti-robot
 check on the password screen and, since July 2024, a mandatory second factor on
 **every** login — a push validation in the "Mon Épargne" app, or an SMS code.
-There is no token to paste and no unattended path. A Playwright sidecar therefore
-drives a real Chromium through the login, and the resulting session is persisted
-encrypted so later syncs skip the second factor until Amundi invalidates it.
+The sidecar opens Chromium for interactive login. Picsou encrypts the resulting
+session. Until Amundi expires it, every import, including the first one, reads
+positions through Playwright's HTTP client without starting a browser.
+Each read has its own cookies, bearer and request context. It uses the configured
+proxy, refuses redirects and releases the context on success or failure.
+The sidecar limits reads to four concurrent drivers independently of login slots.
+An HTTP 401 or 403 requires the member to sign in again.
 
 Sign-in is two screens on an Angular SPA at `/#/connexion`: the account number
 with a "Suivant" button, then the password with "Connexion". The anti-robot
@@ -217,9 +221,10 @@ See [the ADR](../decisions/2026-08-09-amundi-epargne-salariale-sidecar.md).
   push accepted without a code
 - `AccountServiceTest` — an Amundi account with unpriceable FCPEs falls back to
   the provider total instead of collapsing to zero
-- `services/amundi-auth/test_main.py`, `test_lifecycle.py` — 26 cases run inside
-  the built image in CI: parser rules, session encoding, bearer capture, pending
-  TTL, and the HTTP contract
+- `services/amundi-auth/test_main.py`, `test_lifecycle.py` cover parsing, session
+  encoding, bearer capture, pending expiry and the HTTP contract. A local HTTP
+  fixture verifies the positions request, cookie isolation and redirect refusal
+  with the real Playwright driver and no browser.
 - `frontend/src/pages/sync/AmundiTab.test.tsx` — SMS and app-push paths, error-code
   translation, background failure reporting
 

@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 import time
 import unittest
@@ -7,9 +9,13 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from positions_parser import parse_plans
+from test_main import payload, plan
 from main import (
     MAX_CONCURRENT_BROWSERS,
     PlanPayload,
+    PositionsRequest,
+    POSITIONS_PATH,
+    positions,
     _acquire_browser_slot,
     _release_browser_slot,
     PENDING_TTL_SECONDS,
@@ -188,8 +194,7 @@ class FakePlaywright:
 
 
 class BrowserProxyTest(unittest.IsolatedAsyncioTestCase):
-    """The positions call is a `context.request`, which ignores HTTPS_PROXY
-    unless the browser was launched with the proxy."""
+    """Interactive login uses the operator's proxy."""
 
     async def launch_kwargs(self, env):
         pw = FakePlaywright()
@@ -206,6 +211,55 @@ class BrowserProxyTest(unittest.IsolatedAsyncioTestCase):
         cleared = {name: "" for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")}
         kwargs = await self.launch_kwargs(cleared)
         self.assertIsNone(kwargs["proxy"])
+
+
+class PositionsTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_saturated_reads_fail_before_starting_another_driver(self):
+        slots = asyncio.BoundedSemaphore(1)
+        request = PositionsRequest(sessionState=_encode_session({"cookies": []}, "synthetic"))
+        with patch("main._position_slots", slots), patch("main.async_playwright") as driver:
+            async with slots:
+                with self.assertRaises(HTTPException) as caught:
+                    await positions(request)
+                self.assertEqual((caught.exception.status_code, caught.exception.detail), (503, "UPSTREAM_UNAVAILABLE"))
+                driver.assert_not_called()
+                self.assertTrue(slots.locked())
+
+    async def test_real_request_uses_only_the_saved_session_without_launching_chromium(self):
+        requests = []
+        reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+
+        async def receive(reader, writer):
+            requests.append((await reader.readuntil(b"\r\n\r\n")).decode().lower())
+            body = json.dumps(payload(plan())).encode()
+            writer.write(reply + b"Connection: close\r\n\r\n" + body)
+            await writer.drain()
+            writer.close()
+
+        cookie = {"name": "saved", "value": "one", "domain": "127.0.0.1", "path": "/",
+                  "secure": False, "httpOnly": True, "expires": -1, "sameSite": "Lax"}
+        session = _encode_session({"cookies": [cookie], "origins": []}, "synthetic")
+        async with await asyncio.start_server(receive, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with (
+                patch("main.BASE_URL", f"http://127.0.0.1:{port}"),
+                patch("main.proxy_from_env", return_value=None),
+                patch("main._browsers", MAX_CONCURRENT_BROWSERS),
+                patch("main._new_browser", side_effect=AssertionError("positions launched a browser")),
+            ):
+                plans = await positions(PositionsRequest(sessionState=session))
+                reply = b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\n"
+                other = _encode_session({"cookies": []}, "other")
+                with self.assertRaises(HTTPException) as redirected:
+                    await positions(PositionsRequest(sessionState=other))
+                self.assertEqual(redirected.exception.detail, "UPSTREAM_FORMAT_CHANGED")
+        self.assertEqual([p.externalId for p in plans], ["PEG001"])
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[0].startswith(f"get {POSITIONS_PATH.lower()} "))
+        self.assertIn("\r\nx-noee-authorization: synthetic\r\n", requests[0])
+        self.assertIn("\r\ncookie: saved=one\r\n", requests[0])
+        self.assertIn("\r\nx-noee-authorization: other\r\n", requests[1])
+        self.assertNotIn("\r\ncookie:", requests[1])
 
 
 class PendingAuthenticationLifecycleTest(unittest.IsolatedAsyncioTestCase):
@@ -240,25 +294,42 @@ class ContractTest(unittest.TestCase):
 
     def test_a_gateway_outage_can_be_retried_unless_the_bank_asks_us_to_wait(self):
         session = _encode_session({"cookies": []}, "synthetic")
-        context = AsyncMock()
-        failed = context.request.get.return_value
+        client = AsyncMock()
+        failed = client.get.return_value
         failed.ok = False
         failed.status = 503
         with (
             patch("main.async_playwright") as driver,
-            patch("main._new_browser", return_value=(None, context, TokenCollector())),
+            patch.dict(os.environ, {"HTTPS_PROXY": "http://egress:3128", "NO_PROXY": "localhost"}),
         ):
-            driver.return_value.start = AsyncMock()
+            create = driver.return_value.__aenter__.return_value.request.new_context = AsyncMock(return_value=client)
             for headers in ({}, {"retry-after": "120"}):
                 failed.headers = headers
                 response = self.client.post("/positions", json={"sessionState": session})
                 self.assertEqual(response.status_code, 502)
                 self.assertEqual("X-Picsou-Upstream-Transient" in response.headers, not headers)
 
+        self.assertEqual(create.await_args.kwargs["proxy"], {"server": "http://egress:3128", "bypass": "localhost"})
+        self.assertEqual(client.get.await_args.kwargs["max_redirects"], 0)
+        self.assertEqual(client.dispose.await_count, 2)
+
     def test_an_unknown_attempt_reports_an_expired_authentication(self):
         response = self.client.post("/complete", json={"processId": "gone"})
         self.assertEqual(response.status_code, 410)
         self.assertEqual(response.json()["detail"], "AUTH_ATTEMPT_EXPIRED")
+
+    def test_refused_session_stays_expired_even_when_the_driver_fails_to_dispose(self):
+        session = _encode_session({"cookies": []}, "synthetic")
+        client = AsyncMock()
+        client.dispose.side_effect = RuntimeError("cleanup failed")
+        with patch("main.async_playwright") as driver:
+            driver.return_value.__aenter__.return_value.request.new_context = AsyncMock(return_value=client)
+            for status in (401, 403):
+                client.get.return_value.status = status
+                response = self.client.post("/positions", json={"sessionState": session})
+                self.assertEqual((response.status_code, response.json()), (401, {"detail": "SESSION_EXPIRED"}))
+        self.assertEqual(client.get.await_count, 2)
+        self.assertEqual(client.dispose.await_count, 2)
 
     def test_a_malformed_code_is_reported_as_an_invalid_otp(self):
         response = self.client.post("/complete", json={"processId": "p", "code": "12"})

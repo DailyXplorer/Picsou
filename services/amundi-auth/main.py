@@ -2,8 +2,8 @@
 
 Playwright drives the two-screen login -- account number, then password behind
 a self-solving FriendlyCaptcha -- and the mandatory second factor, either a push
-validation in the "Mon Épargne" app or an SMS code, then reads the espace
-épargnant's own read-only positions endpoint.
+validation in the "Mon Épargne" app or an SMS code. Subsequent position reads
+use an isolated HTTP request context without launching Chromium.
 Credentials, OTP values, the bearer token and raw financial responses are
 never logged.
 """
@@ -71,6 +71,9 @@ POSITIONS_TIMEOUT_SECONDS = 30
 MAX_CONCURRENT_BROWSERS = 4
 _browsers = 0
 _browser_lock = asyncio.Lock()
+# The HTTP driver still costs memory. A long approval must not block a read with
+# an existing session, or let concurrent imports spawn an unbounded set of drivers.
+_position_slots = asyncio.BoundedSemaphore(4)
 
 
 async def _acquire_browser_slot() -> None:
@@ -393,10 +396,7 @@ USER_AGENT = (
 )
 
 
-async def _new_browser(
-    pw: Playwright,
-    storage_state: dict[str, Any] | None = None,
-) -> tuple[Browser, BrowserContext, TokenCollector]:
+async def _new_browser(pw: Playwright) -> tuple[Browser, BrowserContext, TokenCollector]:
     await _acquire_browser_slot()
     try:
         browser = await pw.chromium.launch(headless=True, args=LAUNCH_ARGS, proxy=proxy_from_env())
@@ -407,7 +407,6 @@ async def _new_browser(
         locale="fr-FR",
         timezone_id="Europe/Paris",
         user_agent=USER_AGENT,
-        storage_state=storage_state,
     )
     # Images are left alone -- the login flow was verified with them loading,
     # and the saving is not worth re-validating for. Fonts and media are dead
@@ -593,51 +592,61 @@ async def complete(req: CompleteRequest) -> dict:
         await _dispose_pending_state(state)
 
 
+async def _read_positions(storage_state: dict[str, Any], token: str) -> Any:
+    if _position_slots.locked():
+        raise HTTPException(status_code=503, detail="UPSTREAM_UNAVAILABLE")
+    async with _position_slots, async_playwright() as pw:
+        # The old BrowserContext used the same Playwright HTTP driver. Pass the
+        # operator's proxy explicitly and keep each member's cookie jar isolated.
+        client = await pw.request.new_context(
+            storage_state={"cookies": storage_state.get("cookies", [])},
+            proxy=proxy_from_env(),
+            user_agent=USER_AGENT,
+        )
+        try:
+            response = await client.get(
+                f"{BASE_URL}{POSITIONS_PATH}",
+                headers={"X-noee-authorization": token, "Accept": "application/json"},
+                timeout=POSITIONS_TIMEOUT_SECONDS * 1000,
+                # The custom authorization header belongs only to this endpoint.
+                max_redirects=0,
+            )
+            if response.status in (401, 403):
+                raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
+            if not response.ok:
+                log.warning("Amundi positions request failed (status=%d)", response.status)
+                if response.status == 429 or response.status >= 500:
+                    raise upstream_unavailable(response.status, has_retry_after="retry-after" in response.headers)
+                raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
+            try:
+                return await response.json()
+            except Exception:
+                raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED") from None
+        finally:
+            try:
+                await asyncio.wait_for(client.dispose(), timeout=RESOURCE_CLOSE_TIMEOUT_SECONDS)
+            except Exception:
+                # The driver exits next. Preserve the bank's result, especially a refusal.
+                log.warning("Amundi positions context cleanup failed")
+
+
 @app.post("/positions", response_model=list[PlanPayload])
 async def positions(req: PositionsRequest) -> list[PlanPayload]:
     storage_state, token = _decode_session(req.sessionState)
-
-    pw: Playwright | None = None
-    browser: Browser | None = None
-    context: BrowserContext | None = None
     try:
-        pw = await async_playwright().start()
-        browser, context, _ = await _new_browser(pw, storage_state=storage_state)
-        response = await context.request.get(
-            f"{BASE_URL}{POSITIONS_PATH}",
-            headers={
-                "X-noee-authorization": token,
-                "Accept": "application/json",
-            },
-            timeout=POSITIONS_TIMEOUT_SECONDS * 1000,
-        )
-        if response.status in (401, 403):
-            raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
-        if not response.ok:
-            log.warning("Amundi positions request failed (status=%d)", response.status)
-            if response.status == 429 or response.status >= 500:
-                raise upstream_unavailable(response.status, has_retry_after="retry-after" in response.headers)
-            # A 404/400 means the endpoint moved or the query contract changed --
-            # exactly how `positionsFonds` failed before it was corrected. Calling
-            # that "incomplete plans" points the operator at the wrong cause.
-            raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
-        try:
-            payload = await response.json()
-        except Exception as exc:  # noqa: BLE001 - an HTML error page lands here
-            raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED") from exc
+        payload = await _read_positions(storage_state, token)
         return [PlanPayload.model_validate(plan) for plan in parse_plans(payload)]
     except PositionsFormatError as exc:
         log.warning("Amundi positions payload rejected (code=%s)", exc.code)
         raise HTTPException(status_code=502, detail=exc.code) from exc
-    except ValidationError as exc:
-        raise HTTPException(status_code=502, detail="INVALID_DATA") from exc
+    except ValidationError:
+        raise HTTPException(status_code=502, detail="INVALID_DATA") from None
     except HTTPException:
         raise
-    except PlaywrightError as exc:
-        log.warning("Amundi positions browser failed", exc_info=True)
-        raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE") from exc
+    except PlaywrightError:
+        # Driver exceptions can echo headers, including the member's bearer.
+        log.warning("Amundi positions request failed")
+        raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE") from None
     except Exception as exc:
-        log.exception("Unexpected Amundi positions failure")
-        raise HTTPException(status_code=500, detail="INTERNAL_ERROR") from exc
-    finally:
-        await _close_resources(context, browser, pw)
+        log.error("Unexpected Amundi positions failure (error_type=%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="INTERNAL_ERROR") from None

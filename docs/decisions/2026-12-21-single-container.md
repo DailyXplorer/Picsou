@@ -23,6 +23,13 @@ flow uses the selected country and institution from Enable Banking. The member
 initiates the search and chooses whether to authorise access. Never silently
 switch a connected account to a different provider.
 
+Separate sign-in from scheduled reads. If a connector already uses an HTTP
+request for its snapshot, give it an isolated request context with the saved
+session. Amundi uses this path. When the read needs a page, a connector can
+reuse its browser process briefly after sign-in. Bricks closes the login
+context first and creates a new guarded context for the matching session.
+Both paths respect the [session rules](./2026-12-14-scheduled-sidecars.md).
+
 ## Alternatives considered
 
 ### Bundle the browsers in the main image
