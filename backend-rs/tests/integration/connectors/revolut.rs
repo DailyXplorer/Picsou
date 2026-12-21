@@ -255,7 +255,17 @@ async fn remember_stores_credentials_blank_sync_reuses_them_and_remember_false_c
     assert_eq!(st["connected"], true);
     assert_eq!(st["remembered"], true);
 
-    // Blank sync now succeeds by decrypting stored credentials.
+    // A live profile is sufficient even with a stored login.
+    sidecar.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .and(body_partial_json(
+            json!({"allowLogin":false, "phoneNumber":"", "passcode":""}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(wallet()))
+        .expect(1)
+        .mount(&sidecar)
+        .await;
     let blank_done = discover(&app, &client, json!({})).await;
     assert_eq!(blank_done["done"], true);
     assert_eq!(blank_done["discovered"][0]["alreadyImported"], true);
@@ -279,6 +289,205 @@ async fn remember_stores_credentials_blank_sync_reuses_them_and_remember_false_c
             .status,
         SyncStatus::SkippedNotConnected
     );
+}
+
+fn wallet() -> Value {
+    json!({"accounts":[{"externalId":"w-1", "name":"Revolut EUR", "type":"CHECKING",
+        "balance":n("10"), "currency":"EUR", "transactions":[]}]})
+}
+
+async fn remember_login(
+    app: &picsou::testing::TestApp,
+    client: &picsou::testing::Client,
+    sidecar: &MockServer,
+) {
+    mount_sync(sidecar, wallet()["accounts"].clone()).await;
+    let done = discover(
+        app,
+        client,
+        json!({"phoneNumber":PHONE,"passcode":PASSCODE}),
+    )
+    .await;
+    assert_eq!(done["done"], true);
+    assert_eq!(
+        client
+            .post("/api/revolut/sync/confirm")
+            .json(&json!({"selectedExternalIds":["w-1"],"remember":true,"voluntary":true}))
+            .send()
+            .await
+            .status,
+        204
+    );
+    sidecar.reset().await;
+}
+
+#[tokio::test]
+async fn quick_sync_only_uses_the_saved_login_after_confirmed_expiry() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, id) = admin(&app).await;
+    remember_login(&app, &client, &sidecar).await;
+    let profile =
+        json!({"memberId": id.to_string(),"allowLogin":false,"phoneNumber":"","passcode":""});
+    for (status, error) in [
+        (502, "UPSTREAM_UNAVAILABLE"),
+        (403, "HUMAN_VERIFICATION_REQUIRED"),
+        (401, "UNAUTHORIZED"),
+    ] {
+        sidecar.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/sync"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"error":error})))
+            .expect(1)
+            .mount(&sidecar)
+            .await;
+        let failed = discover(&app, &client, json!({})).await;
+        assert!(failed["error"].is_string());
+        let calls = sidecar.received_requests().await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].body_json::<Value>().unwrap(), profile);
+    }
+    sidecar.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .and(body_partial_json(profile))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error":"SESSION_EXPIRED"})))
+        .expect(1)
+        .mount(&sidecar)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .and(body_partial_json(
+            json!({"memberId":id.to_string(),"phoneNumber":PHONE,"passcode":PASSCODE,
+                                      "allowLogin":true,"loginAfterExpiry":true}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(wallet()))
+        .expect(1)
+        .mount(&sidecar)
+        .await;
+    let done = discover(&app, &client, json!({})).await;
+    assert_eq!(done["discovered"][0]["alreadyImported"], true);
+}
+
+#[tokio::test]
+async fn forgetting_revolut_during_quick_sync_prevents_login_and_confirmation() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, _) = admin(&app).await;
+    remember_login(&app, &client, &sidecar).await;
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"error":"SESSION_EXPIRED"}))
+                .set_delay(std::time::Duration::from_millis(300))
+        })
+        .expect(1)
+        .mount(&sidecar)
+        .await;
+    let (done, deleted) = tokio::join!(discover(&app, &client, json!({})), async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        client.delete("/api/revolut/session").send().await
+    });
+    assert_eq!(deleted.status, 204);
+    assert_eq!(done["errorCode"], "AUTH_ATTEMPT_EXPIRED");
+    let calls = sidecar.received_requests().await.unwrap();
+    assert_eq!(calls[0].body_json::<Value>().unwrap()["allowLogin"], false);
+    assert_eq!(
+        client
+            .post("/api/revolut/sync/confirm")
+            .json(&json!({"selectedExternalIds":["w-1"],"remember":true}))
+            .send()
+            .await
+            .status,
+        422
+    );
+    assert_eq!(count(&app, "SELECT count(*) FROM revolut_session").await, 0);
+}
+
+#[tokio::test]
+async fn quick_sync_keeps_the_saved_ciphertext_and_forget_discards_the_preview() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, id) = admin(&app).await;
+    remember_login(&app, &client, &sidecar).await;
+    let stored = || async {
+        picsou::db::query_scalar::<String>(
+            "SELECT credentials_enc FROM revolut_session WHERE member_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap()
+    };
+    let original = stored().await;
+    let confirm = json!({"selectedExternalIds":["w-1"],"remember":true});
+    mount_sync(&sidecar, wallet()["accounts"].clone()).await;
+    let done = discover(&app, &client, json!({})).await;
+    assert_eq!(done["discovered"][0]["alreadyImported"], true);
+    assert_eq!(
+        client
+            .post("/api/revolut/sync/confirm")
+            .json(&confirm)
+            .send()
+            .await
+            .status,
+        204
+    );
+    assert_eq!(stored().await, original);
+
+    let next = discover(&app, &client, json!({})).await;
+    assert_eq!(next["discovered"][0]["alreadyImported"], true);
+    assert_eq!(
+        client.delete("/api/revolut/session").send().await.status,
+        204
+    );
+    assert_eq!(
+        client
+            .post("/api/revolut/sync/confirm")
+            .json(&confirm)
+            .send()
+            .await
+            .status,
+        422
+    );
+    assert_eq!(count(&app, "SELECT count(*) FROM revolut_session").await, 0);
+}
+
+#[tokio::test]
+async fn profile_expiry_allows_one_manual_login_and_no_scheduled_login() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, id) = admin(&app).await;
+    remember_login(&app, &client, &sidecar).await;
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error":"SESSION_EXPIRED"})))
+        .expect(3)
+        .mount(&sidecar)
+        .await;
+    assert_eq!(
+        revolut::resync_reporting(&app.state, id).await.status,
+        SyncStatus::NeedsReauth
+    );
+    assert_eq!(sidecar.received_requests().await.unwrap().len(), 1);
+    let done = discover(&app, &client, json!({})).await;
+    assert_eq!(done["errorCode"], "SESSION_EXPIRED");
+    let calls = sidecar.received_requests().await.unwrap();
+    let allow: Vec<_> = calls
+        .iter()
+        .map(|r| {
+            r.body_json::<Value>().unwrap()["allowLogin"]
+                .as_bool()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(allow, [false, false, true]);
 }
 
 #[tokio::test]

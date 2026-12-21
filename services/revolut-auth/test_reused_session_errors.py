@@ -17,6 +17,25 @@ TEST_KEY = "revolut-sidecar-test-key"
 
 
 class ReusedSessionErrorsTest(unittest.TestCase):
+    def test_only_interactive_renewal_skips_the_already_failed_profile_check(self):
+        with patch.dict(os.environ, {"APP_SIDECAR_API_KEY": TEST_KEY}), TestClient(main.app) as client:
+            for allowed in (False, True):
+                with self.subTest(allowed=allowed), \
+                        patch.object(main, "_harvest_from_profile", return_value=None) as reuse, \
+                        patch.object(main, "_open_camoufox", side_effect=main.BrowserLaunchError("offline")) as launch:
+                    response = client.post("/sync", headers={"X-Picsou-Sidecar-Key": TEST_KEY},
+                                           json={"phoneNumber": "synthetic", "passcode": "000000",
+                                                 "memberId": "synthetic-renewal", "allowLogin": allowed,
+                                                 "loginAfterExpiry": True})
+                    if allowed:
+                        reuse.assert_not_awaited()
+                        launch.assert_called_once()
+                        self.assertEqual(response.status_code, 503)
+                    else:
+                        reuse.assert_awaited_once()
+                        launch.assert_not_called()
+                        self.assertEqual(response.status_code, 401)
+
     def test_a_browser_error_does_not_expire_the_profile_or_restart_login(self):
         member_id = "synthetic-browser-error"
         with patch.dict(os.environ, {"APP_SIDECAR_API_KEY": TEST_KEY}), TestClient(main.app) as client:

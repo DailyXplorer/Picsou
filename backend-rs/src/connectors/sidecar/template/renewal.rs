@@ -15,6 +15,21 @@ pub(crate) enum Renewal {
     NeedsMember,
 }
 
+/// A provider may return a replacement session or renew its own profile.
+/// Only an explicit expiry can release the saved login. The second result
+/// is final, even when the provider immediately reports another expiry.
+pub(crate) async fn after_expiry<T>(
+    first: JobResult<T>,
+    renew: impl Future<Output = JobResult<Option<T>>>,
+) -> JobResult<T> {
+    match first {
+        Err(JobError::Sync(e)) if e.code() == Some(SidecarErrorCode::SessionExpired.as_str()) => {
+            renew.await?.ok_or(JobError::Sync(e))
+        }
+        other => other,
+    }
+}
+
 impl Renewal {
     pub(crate) fn from_login(login: SidecarInitiate) -> JobResult<Self> {
         // A challenge always wins, even if a partial session accompanies it.
@@ -42,21 +57,18 @@ impl<S: SyncStrategy> SyncTemplate<S> {
         read: impl for<'a> Fn(&'a AppState, &'a SyncJob, &'a str) -> BoxFuture<'a, Result<T, E>>,
         renew: impl Future<Output = JobResult<Renewal>>,
     ) -> JobResult<T> {
-        let expired = match job
+        let first = job
             .read_snapshot(state, || read(state, job, &job.plain_state))
-            .await
-        {
-            Err(JobError::Sync(e)) if self.code_of(&e) == SidecarErrorCode::SessionExpired => e,
-            other => return other,
-        };
-        // Poll the renewal only now. It must check the current opt-in after
-        // the bank replied, since the member could have disconnected meanwhile.
-        let Renewal::Granted(fresh) = renew.await? else {
-            return Err(expired.into());
-        };
-        // The bank can retire the old state even if the new snapshot fails.
-        self.save_renewal(state, job, &fresh).await?;
-        read(state, job, &fresh).await.map_err(Into::into)
+            .await;
+        after_expiry(first, async {
+            let Renewal::Granted(fresh) = renew.await? else {
+                return Ok(None);
+            };
+            // The bank can retire the old state even if the new snapshot fails.
+            self.save_renewal(state, job, &fresh).await?;
+            read(state, job, &fresh).await.map(Some).map_err(Into::into)
+        })
+        .await
     }
 
     /// The transaction ends before any network call. AMEX also holds its

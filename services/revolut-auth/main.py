@@ -853,13 +853,15 @@ class SyncRequest(BaseModel):
     passcode: str
     memberId: str
     allowLogin: bool = True
+    # The Rust worker has already tried this profile and received SESSION_EXPIRED.
+    # This flag never enables a login on its own.
+    loginAfterExpiry: bool = False
 
 
 async def _harvest_from_profile(member_id: str) -> Optional[Dict[str, Any]]:
     """Sync from an existing profile session WITHOUT logging in (headless). Returns the
-    accounts if the session is still alive, or None if it's dead/absent -- in which case
-    the caller performs a fresh login. This is what makes repeated syncs within a session's
-    lifetime need no mobile approval, and lets a future keep-alive make daily sync free."""
+    accounts if the session is still alive, or None if it's dead/absent. Only
+    interactive requests are allowed to start a fresh login."""
     if not _has_profile(member_id):
         return None
     log.info("member %s: launching headless browser (session reuse attempt)", member_id)
@@ -907,7 +909,9 @@ async def sync(req: SyncRequest):
         log.info("member %s: checking for a reusable session", req.memberId)
         t0 = time.monotonic()
         try:
-            reused = await _harvest_from_profile(req.memberId)
+            # A second token update could consume the same grant twice. A
+            # scheduled call always takes the profile-only path.
+            reused = None if req.allowLogin and req.loginAfterExpiry else await _harvest_from_profile(req.memberId)
         except HTTPException:
             # A typed harvest failure is not an expired session or a reason to log in again.
             raise

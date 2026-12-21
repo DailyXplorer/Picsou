@@ -112,6 +112,10 @@ their adapters. American Express lets members replace the saved login
 without changing the session. A late refusal can erase only the exact
 credentials the worker used.
 
+The shared `after_expiry` check also handles Revolut's interactive quick
+sync. Its browser owns the profile, so the second call returns accounts
+directly. The scheduler cannot start that call.
+
 ## Alternatives considered
 
 ### Save the session alongside the accounts

@@ -104,12 +104,18 @@ fn unexpected(message: impl Into<String>) -> JobError {
     JobError::App(AppError::Internal(message.into()))
 }
 
-/// A profile-only read never carries a phone number or passcode. The Python sidecar
-/// still requires the two fields even when it must stop at an expired session.
+/// The scheduler and Desktop can only use the profile. A manual renewal
+/// has already tried it, so it must not repeat the token request.
+pub(super) enum Access<'a> {
+    Profile,
+    Interactive(&'a Credentials),
+    AfterExpiry(&'a Credentials),
+}
+
 pub async fn sync(
     state: &AppState,
     member_id: i64,
-    login: Option<&Credentials>,
+    access: Access<'_>,
 ) -> Result<Vec<RevolutAccountData>, JobError> {
     tracing::info!("Requesting Revolut sync via revolut-auth sidecar for member {member_id}");
     let http = SidecarHttp::new(state, SERVICE, "Revolut");
@@ -118,12 +124,19 @@ pub async fn sync(
         http.clone(),
         member_id,
     )));
-    let body = json!({
+    let login = match access {
+        Access::Profile => None,
+        Access::Interactive(c) | Access::AfterExpiry(c) => Some(c),
+    };
+    let mut body = json!({
         "phoneNumber": login.map_or("", |c| c.phone.as_str()),
         "passcode": login.map_or("", |c| c.passcode.as_str()),
         "memberId": member_id.to_string(),
         "allowLogin": login.is_some(),
     });
+    if matches!(access, Access::AfterExpiry(_)) {
+        body["loginAfterExpiry"] = Value::Bool(true);
+    }
     let response = match http
         .send(Method::POST, "/sync", Some(&body), SYNC_TIMEOUT)
         .await
@@ -137,6 +150,15 @@ pub async fn sync(
         }
     };
     if !response.is_success() {
+        // A proxy can answer 401 too. Only the server adapter's explicit
+        // profile expiry is permission to try a saved interactive login.
+        if matches!(access, Access::Profile)
+            && !super::sync::webview_supported(state)
+            && response.status == StatusCode::UNAUTHORIZED
+            && response.json::<Value>().ok() != Some(json!({"error":"SESSION_EXPIRED"}))
+        {
+            return Err(sync_error(GENERIC_FAILURE));
+        }
         return Err(map_status(response.status, member_id));
     }
     if response.body.iter().all(u8::is_ascii_whitespace) {

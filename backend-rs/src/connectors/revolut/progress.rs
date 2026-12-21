@@ -200,17 +200,19 @@ impl RevolutProgress {
         member_id: i64,
         preview: Vec<DiscoveredRevolutAccount>,
         raw: Vec<RevolutAccountData>,
-        credentials: Credentials,
+        credentials: Option<Credentials>,
         now: DateTime<Utc>,
     ) {
         let mut inner = self.inner();
-        inner.credentials.insert(
-            member_id,
-            PendingCredentials {
-                credentials,
-                expires_at: now + PENDING_CREDENTIALS_TTL,
-            },
-        );
+        if let Some(credentials) = credentials {
+            inner.credentials.insert(
+                member_id,
+                PendingCredentials {
+                    credentials,
+                    expires_at: now + PENDING_CREDENTIALS_TTL,
+                },
+            );
+        }
         if let Some(job) = inner.jobs.get_mut(&member_id) {
             job.accounts_found = i32::try_from(raw.len()).ok();
             job.preview = Some(preview);
@@ -249,9 +251,14 @@ impl RevolutProgress {
         before - inner.credentials.len()
     }
 
-    /// Drops any unconfirmed credentials held for a member (e.g. on disconnect).
-    pub fn clear_credentials(&self, member_id: i64) {
-        self.inner().credentials.remove(&member_id);
+    /// Forget the preview as well, or a late confirmation could recreate
+    /// the disconnected session. A running task will report its cancellation.
+    pub fn forget(&self, member_id: i64) {
+        let mut inner = self.inner();
+        inner.credentials.remove(&member_id);
+        if inner.jobs.get(&member_id).is_some_and(|job| !job.running) {
+            inner.jobs.remove(&member_id);
+        }
     }
 
     /// `code` is the stable code the UI translates, None when the failure has none.
@@ -283,11 +290,11 @@ mod tests {
         let progress = RevolutProgress::default();
         let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
         assert!(progress.start_if_idle(1, t0));
-        progress.discovered(1, Vec::new(), Vec::new(), sample_credentials(), t0);
+        progress.discovered(1, Vec::new(), Vec::new(), Some(sample_credentials()), t0);
 
         let t1 = t0 + TimeDelta::minutes(10);
         assert!(progress.start_if_idle(2, t1));
-        progress.discovered(2, Vec::new(), Vec::new(), sample_credentials(), t1);
+        progress.discovered(2, Vec::new(), Vec::new(), Some(sample_credentials()), t1);
 
         // At exact expiry of member 1 (t0 + 15m), member 1 is evicted while member 2 survives.
         let at_expiry = t0 + PENDING_CREDENTIALS_TTL;

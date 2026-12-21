@@ -534,7 +534,13 @@ the final read fails, the new session survives and the last successful
 import time stays unchanged. If stale recovery has already queued the
 next attempt, the previous worker cannot fail that attempt.
 
-For a new connector, use this path only if its existing login flow supports
+Revolut shares the `after_expiry` decision with the template for
+[interactive quick sync](revolut-sidecar.md#how-it-works). Its sidecar owns
+the browser profile. A scheduled sync can refresh that profile but cannot
+use a saved passcode. BNP and Hello bank! use only the verified cookie
+path above. Confirmed expiry requires a new sign-in.
+
+For a new connector, use the full template only if its existing login flow supports
 unattended renewal. Keep login attempts out of the read callback. A source
 that only rotates a token during collection can use the snapshot path above.
 

@@ -15,11 +15,13 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::adapter::{self, GENERIC_FAILURE, RevolutAccountData, RevolutTxn};
+use super::adapter::{self, Access, GENERIC_FAILURE, RevolutAccountData, RevolutTxn};
 use super::progress::{Credentials, DiscoveredRevolutAccount};
 use crate::AppState;
 use crate::connectors::sidecar::jobs::Pool;
-use crate::connectors::sidecar::{CallError, JobError, SidecarHttp, SyncError};
+use crate::connectors::sidecar::{
+    CallError, JobError, JobResult, SidecarHttp, SyncError, after_expiry,
+};
 use crate::error::{AppError, AppResult};
 use crate::ledger::accounts::{self, NewAccount};
 use crate::ledger::categorize::{self, CategorizationContext};
@@ -256,88 +258,91 @@ fn friendly(code: &str) -> &str {
     }
 }
 
-fn blank(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim().is_empty())
+/// Capture this when the member requests the job, before it waits in the pool.
+pub(super) fn login_generation(state: &AppState, member_id: i64) -> u64 {
+    webview_logins(state).generation(member_id)
 }
 
-async fn resolve_credentials(
+/// A quick sync can refresh the browser profile without releasing the
+/// saved login. Only a member-initiated retry may use it after expiry.
+async fn quick_sync(
     state: &AppState,
     member_id: i64,
-    phone_number: Option<&str>,
-    passcode: Option<&str>,
-) -> Result<Credentials, JobError> {
-    if let (Some(phone), Some(passcode)) = (phone_number, passcode)
-        && !blank(Some(phone))
-        && !blank(Some(passcode))
-    {
-        return Ok(Credentials {
-            phone: phone.to_owned(),
-            passcode: passcode.to_owned(),
-        });
+    generation: u64,
+) -> JobResult<Vec<RevolutAccountData>> {
+    let no_login = || SyncError::uncoded(NO_SAVED_CREDENTIALS);
+    let initial = find_session(&state.db, member_id)
+        .await?
+        .ok_or_else(no_login)?;
+    if webview_supported(state) {
+        return adapter::sync(state, member_id, Access::Profile).await;
     }
-    if let Some(credentials) = load_stored_credentials(state, member_id).await? {
-        return Ok(credentials);
+    if !initial.remember_credentials || initial.credentials_enc.is_none() {
+        return Err(no_login().into());
     }
-    if webview_supported(state) && find_session(&state.db, member_id).await?.is_some() {
-        return Ok(Credentials {
-            phone: String::new(),
-            passcode: String::new(),
-        });
-    }
-    Err(JobError::Sync(SyncError::uncoded(NO_SAVED_CREDENTIALS)))
+    let first = adapter::sync(state, member_id, Access::Profile).await;
+    after_expiry(first, async {
+        let current = find_session(&state.db, member_id).await?;
+        webview_logins(state).require_generation(member_id, generation)?;
+        let Some(encrypted) = current
+            .filter(|s| {
+                s.id == initial.id
+                    && s.remember_credentials
+                    && s.credentials_enc == initial.credentials_enc
+            })
+            .and_then(|s| s.credentials_enc)
+        else {
+            return Ok(None);
+        };
+        // Do not keep a second copy of the saved login until confirmation.
+        let credentials: Credentials = state
+            .crypto
+            .decrypt(&encrypted)
+            .ok()
+            .map(zeroize::Zeroizing::new)
+            .and_then(|plain| serde_json::from_str(&plain).ok())
+            .filter(|c: &Credentials| !c.phone.trim().is_empty() && !c.passcode.trim().is_empty())
+            .ok_or_else(no_login)?;
+        adapter::sync(state, member_id, Access::AfterExpiry(&credentials))
+            .await
+            .map(Some)
+    })
+    .await
 }
 
-async fn load_stored_credentials(
+/// A WebView and a server discovery share the same lifetime. A disconnect
+/// invalidates both a queued request and a preview still being prepared.
+pub(super) async fn discover(
     state: &AppState,
     member_id: i64,
-) -> sqlx::Result<Option<Credentials>> {
-    let Some(session) = find_session(&state.db, member_id).await? else {
-        return Ok(None);
-    };
-    if !session.remember_credentials {
-        return Ok(None);
-    }
-    let Some(encrypted) = session.credentials_enc else {
-        return Ok(None);
-    };
-    let decoded = state
-        .crypto
-        .decrypt(&encrypted)
-        .map_err(|e| e.to_string())
-        .and_then(|json| serde_json::from_str::<Credentials>(&json).map_err(|e| e.to_string()));
-    match decoded {
-        Ok(credentials) => Ok(Some(credentials)),
-        Err(_) => {
-            tracing::warn!("Failed to decrypt/parse stored Revolut credentials");
-            Ok(None)
-        }
-    }
-}
-
-/// The background discovery of a manual sync: harvests with no write, then hands the preview and
-/// the raw accounts to the progress registry. Never fails: the outcome is the job's terminal state.
-pub async fn discover(
-    state: &AppState,
-    member_id: i64,
+    generation: u64,
     phone_number: Option<String>,
     passcode: Option<String>,
 ) {
     let progress = &state.connectors.seams.revolut_progress;
+    let logins = webview_logins(state);
     let outcome = JobError::caught(async {
-        let credentials = resolve_credentials(
-            state,
-            member_id,
-            phone_number.as_deref(),
-            passcode.as_deref(),
-        )
-        .await?;
-        let login = (!webview_supported(state)).then_some(&credentials);
-        let harvested = adapter::sync(state, member_id, login).await?;
+        logins.require_generation(member_id, generation)?;
+        let credentials = phone_number
+            .zip(passcode)
+            .filter(|(phone, code)| {
+                !webview_supported(state) && !phone.trim().is_empty() && !code.trim().is_empty()
+            })
+            .map(|(phone, passcode)| Credentials { phone, passcode });
+        let harvested = match &credentials {
+            Some(login) => adapter::sync(state, member_id, Access::Interactive(login)).await?,
+            None => quick_sync(state, member_id, generation).await?,
+        };
         let preview = build_preview(state, &harvested, member_id).await?;
         Ok::<_, JobError>((harvested, preview, credentials))
     })
     .await;
-    match outcome {
+    let _write = logins.write.lock().await;
+    match logins
+        .require_generation(member_id, generation)
+        .map_err(JobError::from)
+        .and(outcome)
+    {
         Ok((harvested, preview, credentials)) => {
             progress.discovered(
                 member_id,
@@ -416,6 +421,8 @@ pub async fn confirm_sync(
     remember: bool,
     voluntary: bool,
 ) -> AppResult<()> {
+    let logins = webview_logins(state);
+    let generation = logins.generation(member_id);
     let (discovered, credentials) = state
         .connectors
         .seams
@@ -437,6 +444,9 @@ pub async fn confirm_sync(
         discovered.iter().filter(|d| is_selected(d)),
     )
     .await?;
+    // Serialize only the local commit with Forget, never the bank read.
+    let write = logins.write.lock().await;
+    logins.require_generation(member_id, generation)?;
     let mut tx = state.db.begin().await?;
     if voluntary {
         for data in discovered.iter().filter(|d| is_selected(d)) {
@@ -461,11 +471,8 @@ pub async fn confirm_sync(
     )
     .await?;
     if remember && credentials.is_none() {
-        // The discovery's credentials expired before this confirm: keep whatever the member
-        // already remembered instead of clearing it, and only mark the sync.
-        tracing::warn!(
-            "Revolut discovery credentials expired before confirmation for member {member_id} -- keeping the stored credentials"
-        );
+        // A profile read has no pending credentials. Keep the original
+        // ciphertext, just as when the confirmation window has elapsed.
         let touched = crate::db::query(
             "UPDATE revolut_session SET last_synced_at = $2, updated_at = $2 WHERE member_id = $1",
         )
@@ -482,6 +489,7 @@ pub async fn confirm_sync(
         apply_post_sync_session_state(state, &mut tx.as_handle(), member_id, remembered).await?;
     }
     tx.commit().await?;
+    drop(write);
     crate::ledger::transfers::after_import(
         &state.db,
         &*state.ledger.dividends,
@@ -837,43 +845,6 @@ fn verified_transfer_legs(accounts: &[RevolutAccountData]) -> HashSet<TransferKe
     verified
 }
 
-/// Background discovery driven by a completed Desktop WebView login: pulls the freshly cached
-/// snapshot from the WebView bridge without prompting for credentials.
-pub async fn discover_webview(state: &AppState, member_id: i64) {
-    let progress = &state.connectors.seams.revolut_progress;
-    let outcome = JobError::caught(async {
-        let harvested = adapter::sync(state, member_id, None).await?;
-        let preview = build_preview(state, &harvested, member_id).await?;
-        Ok::<_, JobError>((
-            harvested,
-            preview,
-            Credentials {
-                phone: String::new(),
-                passcode: String::new(),
-            },
-        ))
-    })
-    .await;
-    match outcome {
-        Ok((harvested, preview, credentials)) => {
-            progress.discovered(
-                member_id,
-                preview,
-                harvested,
-                credentials,
-                state.clock.now(),
-            );
-        }
-        Err(JobError::Sync(error)) => {
-            progress.error(member_id, friendly(&error.message), error.code());
-        }
-        Err(other) => {
-            tracing::warn!("Revolut WebView discovery failed for member {member_id}: {other}");
-            progress.error(member_id, GENERIC_FAILURE, None);
-        }
-    }
-}
-
 async fn ensure_session_row(
     state: &AppState,
     conn: &mut DbHandle<'_>,
@@ -1062,7 +1033,7 @@ pub async fn poll_webview_status(
                 if progress.start_if_idle(member_id, state.clock.now()) {
                     let task_state = state.clone();
                     let submitted = state.connectors.jobs.submit("REVOLUT", pool, async move {
-                        discover_webview(&task_state, member_id).await;
+                        discover(&task_state, member_id, current.generation, None, None).await;
                     });
                     if submitted.is_err() {
                         tracing::warn!(
@@ -1143,12 +1114,11 @@ pub async fn disconnect(state: &AppState, member_id: i64) -> AppResult<()> {
     let logins = webview_logins(state);
     let cancelled_webviews = {
         let _write = logins.write.lock().await;
+        // Confirm reads the generation before taking its preview. Remove
+        // the preview before publishing the new generation so the old
+        // selection can never be paired with the new generation.
+        state.connectors.seams.revolut_progress.forget(member_id);
         let webviews = logins.forget_member(member_id);
-        state
-            .connectors
-            .seams
-            .revolut_progress
-            .clear_credentials(member_id);
         if let Some(session) = find_session(&state.db, member_id).await? {
             crate::db::query("DELETE FROM revolut_session WHERE id = $1 AND member_id = $2")
                 .bind(session.id)
@@ -1218,7 +1188,7 @@ async fn unattended_sync(
     member_id: i64,
     session: &SessionRow,
 ) -> Result<(), JobError> {
-    let harvested = match adapter::sync(state, member_id, None).await {
+    let harvested = match adapter::sync(state, member_id, Access::Profile).await {
         Ok(harvested) => harvested,
         Err(JobError::Sync(mut error)) => {
             error.message = friendly(&error.message).to_owned();

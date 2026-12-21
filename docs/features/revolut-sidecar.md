@@ -17,7 +17,7 @@ vaults, transactions); Invest/crypto are separate future phases (endpoints noted
 The `services/revolut-auth/` sidecar (Python + FastAPI + **Camoufox** = stealth Firefox) owns a
 **persistent browser profile per member** and exposes ONE data endpoint:
 
-- `POST /sync {phoneNumber, passcode, memberId, allowLogin=true}` — first tries to **reuse the member's still-live
+- `POST /sync {phoneNumber, passcode, memberId, allowLogin=true, loginAfterExpiry=false}` first tries to **reuse the member's still-live
   profile session** (headless, no login, no mobile approval); if that session is dead/absent it does
   an **automated login** (Camoufox auto-fills phone + passcode; the user approves the push on their
   phone) then harvests. `allowLogin=false` is for unattended scheduler calls: reuse a live profile if
@@ -33,6 +33,20 @@ The `services/revolut-auth/` sidecar (Python + FastAPI + **Camoufox** = stealth 
 - `GET /progress/{memberId}` — the sidecar's live phase for the in-flight `/sync` (CHECKING_SESSION →
   LOGGING_IN → AWAITING_APPROVAL w/ countdown → HARVESTING w/ accounts-found). Purely additive; it does
   not change `/sync`'s control flow or error codes.
+
+**Quick sync with a saved login.** On the server, Rust first sends empty
+credential fields and `allowLogin=false`. A successful profile read leaves
+the encrypted login untouched when the member keeps the remember option.
+Only HTTP 401 with the exact body `{"error":"SESSION_EXPIRED"}` permits a
+second call. Rust checks the member, session and saved login again before
+decrypting it. This one interactive call sets both `allowLogin` and
+`loginAfterExpiry` so the adapter skips the token request it already made.
+The bank can still require approval. A challenge or an outage ends the run.
+Update the backend and sidecar together to avoid a second profile check.
+
+Disconnecting invalidates an in-flight discovery and discards any pending
+preview. Confirming an old preview cannot reconnect the member. Desktop
+and scheduled imports always use the profile without sending a passcode.
 
 **Live progress + selection (backend as a background job).** The backend no longer blocks the HTTP
 request for the whole sidecar call (which nginx killed at its 60 s `/api` read-timeout on a fresh login).
@@ -254,10 +268,10 @@ and while polling for approval; shared app initialization does not replace it.
 
 Manual (Add account / Sync tab) — background job + poll + confirm:
 ```
-POST /api/revolut/sync ──202──> RevolutSyncService.discover(memberId, phone, passcode)  [revolutSyncExecutor]
+POST /api/revolut/sync ──202──> discover (manual request or WebView)
    frontend polls GET /sync/progress ◀── adapter polls sidecar /progress (phase/countdown/count)
-     → RevolutAdapter → sidecar POST /sync : reuse live session ─ yes → harvest
-                                             └ no → auto-login (user approves push) → harvest
+   → sidecar POST /sync checks the profile and harvests if signed in
+   → only an interactive server request can start a login after expiry
      → sidecar emits wallet parents + pockets/vaults as children → SyncProgressService.setDiscovered (in-memory)
    discovery done → frontend picks accounts →
 POST /api/revolut/sync/confirm {selectedExternalIds, remember, voluntary}
