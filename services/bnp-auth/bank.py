@@ -733,19 +733,23 @@ async def fetch_json(page: Any, key: str, body: dict | None = None) -> Any:
     return parsers.loads(result["text"])
 
 
-def session_alive(info: Any) -> bool:
-    """Signed in: InfosClient answers `codeRetour` 0 AND carries `data`.
+def check_session(info: Any) -> None:
+    """Keep unknown replies distinct from the explicit signs of an expired session."""
+    data = parsers.envelope(info)
+    if "data" not in info or (data is not None and not isinstance(data, (dict, list))):
+        raise parsers.ParseError("UPSTREAM_FORMAT_CHANGED")
+    # The signed-in site can still answer "0" and "OK" after idle expiry, with data: null.
+    if not data:
+        raise parsers.SessionExpired()
 
-    The code alone is not enough. Signed out, the public site answers `"-10"` ("user not connected", a
-    string). The signed-in site whose session idled out still answers `"0"` and "OK", with `data: null`
-    (seen live), and its data endpoints then answer a generic error (`codeRetour` 99)."""
-    if not isinstance(info, dict):
-        return False
+
+def session_alive(info: Any) -> bool:
+    """During interactive login only a confirmed customer block can finish the wait."""
     try:
-        code = int(str(info.get("codeRetour")).strip())
-    except ValueError:
+        check_session(info)
+    except (parsers.SessionExpired, parsers.ParseError):
         return False
-    return code == 0 and bool(info.get("data"))
+    return True
 
 
 async def probe_session(page: Any, brand: Brand) -> bool | None:
@@ -1124,8 +1128,7 @@ class BrowserBankClient:
         if not on_site(page.url, brand):
             raise await stop("snapshot_off_site")
         try:
-            if not session_alive(await fetch_json(page, INFOS_CLIENT)):
-                raise await stop("snapshot_info_dead")
+            check_session(await fetch_json(page, INFOS_CLIENT))
             # Only the confirmed session is eligible. A later error page can
             # change cookies again, including replacing them with anonymous ones.
             if previous is not None:

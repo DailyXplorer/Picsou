@@ -1163,6 +1163,28 @@ class FlowTest(unittest.TestCase):
             self.accounts(FakePage(SECURE), fetch)
         self.assertEqual(caught.exception.detail, "SESSION_EXPIRED")
 
+    def test_inconclusive_session_checks_neither_expire_nor_renew_a_session(self):
+        for brand in bank.BRANDS.values():
+            for body, detail in (
+                ({"codeRetour": 99, "data": None}, "UPSTREAM_UNAVAILABLE"),
+                ({"codeRetour": "unknown"}, "UPSTREAM_FORMAT_CHANGED"),
+                ({"codeRetour": 0}, "UPSTREAM_FORMAT_CHANGED"),
+                ({"codeRetour": 0, "data": "unexpected"}, "UPSTREAM_FORMAT_CHANGED"),
+                ([], "UPSTREAM_FORMAT_CHANGED"),
+            ):
+                with self.subTest(brand=brand.name, body=body):
+                    page = FakePage(f"https://{brand.site}/secure")
+                    page.goto = AsyncMock()
+                    state = state_for(page, brand)
+                    jar = [{"name": "S", "value": "original", "domain": brand.site, "path": "/"}]
+                    fetch = AsyncMock(return_value=body)
+                    with patch.object(bank, "launch", AsyncMock(return_value=state)), \
+                            patch.object(bank, "fetch_json", fetch), self.assertRaises(HTTPException) as caught:
+                        run(self.client.accounts(bank.encode_session(brand, jar)))
+                    self.assertEqual((caught.exception.status_code, caught.exception.detail), (502, detail))
+                    fetch.assert_awaited_once_with(page, bank.INFOS_CLIENT)
+                    state["context"].cookies.assert_not_awaited()
+
     def test_accounts_returns_the_snapshot_and_the_rotated_jar(self):
         answers = {
             bank.INFOS_CLIENT: SIGNED_IN,

@@ -748,9 +748,7 @@ impl BnpWebviewManager {
         let info = self
             .http_fetch_json(&host, &jar, "GET", INFOS_CLIENT, None)
             .await?;
-        if !bnp_parsers::session_alive(&info) {
-            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED"));
-        }
+        bnp_parsers::check_session(&info).map_err(envelope_error)?;
 
         let confirmed = checkpoint(&decoded.cookies, &jar).and_then(|cookies| {
             encode_session(decoded.brand, cookies, decoded.landing.as_deref()).ok()
@@ -939,10 +937,14 @@ where
 }
 
 fn unwrap_envelope(raw: &Value) -> Result<Value, ApiError> {
-    bnp_parsers::envelope(raw).map_err(|err| match err {
+    bnp_parsers::envelope(raw).map_err(envelope_error)
+}
+
+fn envelope_error(err: EnvelopeError) -> ApiError {
+    match err {
         EnvelopeError::SessionExpired => ApiError::new(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED"),
         EnvelopeError::ParseError(code) => ApiError::new(StatusCode::BAD_GATEWAY, code),
-    })
+    }
 }
 
 struct WebviewFetchFailure {

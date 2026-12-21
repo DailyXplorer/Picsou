@@ -132,22 +132,22 @@ pub fn envelope(body: &Value) -> Result<Value, EnvelopeError> {
     Ok(body.get("data").cloned().unwrap_or(Value::Null))
 }
 
-/// Signed in: `InfosClient` answers `codeRetour` 0 AND carries a non-empty `data` value.
+/// An error response must stop the read without discarding a potentially live session.
+pub fn check_session(info: &Value) -> Result<(), EnvelopeError> {
+    match envelope(info)? {
+        Value::Object(data) if !data.is_empty() => Ok(()),
+        Value::Array(data) if !data.is_empty() => Ok(()),
+        // After idle expiry InfosClient can still report success with an empty customer block.
+        Value::Object(_) | Value::Array(_) | Value::Null if info.get("data").is_some() => {
+            Err(EnvelopeError::SessionExpired)
+        }
+        _ => Err(EnvelopeError::ParseError("UPSTREAM_FORMAT_CHANGED")),
+    }
+}
+
+/// Only a confirmed customer block can finish the interactive login.
 pub fn session_alive(info: &Value) -> bool {
-    let Some(code) = code_retour(info) else {
-        return false;
-    };
-    if code != 0 {
-        return false;
-    }
-    match info.get("data") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-        Some(Value::Number(n)) => n.as_i64() != Some(0),
-        Some(Value::Bool(true)) => true,
-    }
+    check_session(info).is_ok()
 }
 
 /// Parses a JSON number or numeric string as a `Decimal`; `None` when absent, boolean, or invalid.
@@ -667,6 +667,32 @@ mod tests {
             json!({"codeRetour": 5, "message": "boom"}),
         ] {
             assert!(matches!(envelope(&body), Err(EnvelopeError::ParseError(_))));
+        }
+    }
+
+    #[test]
+    fn session_check_distinguishes_an_outage_from_a_refusal() {
+        assert_eq!(
+            check_session(&json!({"codeRetour": "99", "data": null})),
+            Err(EnvelopeError::ParseError("UPSTREAM_UNAVAILABLE"))
+        );
+        for malformed in [
+            json!([]),
+            json!({"codeRetour": "?"}),
+            json!({"codeRetour": 0}),
+            json!({"codeRetour": 0, "data": "unexpected"}),
+        ] {
+            assert_eq!(
+                check_session(&malformed),
+                Err(EnvelopeError::ParseError("UPSTREAM_FORMAT_CHANGED"))
+            );
+        }
+        for expired in [
+            json!({"codeRetour": "-10"}),
+            json!({"codeRetour": -30}),
+            json!({"codeRetour": 0, "data": null}),
+        ] {
+            assert_eq!(check_session(&expired), Err(EnvelopeError::SessionExpired));
         }
     }
 

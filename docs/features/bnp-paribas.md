@@ -121,7 +121,7 @@ A dead session has three distinct stages, each with ONE structure-only line
 kind=... cookies=N sent_to_landing=N jar=[NAME@domain[flags],...]` (`*` before the domain for a domain cookie,
 flags `S` secure, `H` httpOnly, `T` session cookie; names and domains only, never a value or an expiry):
 `snapshot_off_site` (the page is not on the bank's site), `snapshot_info_dead` (`InfosClient` answers `codeRetour`
--10 / -30 or answers 0 without a customer block, or a data answer says -10 / -30), `snapshot_http_401` (the bank
+-10 / -30 or answers 0 with a null or empty customer block, or a data answer says -10 / -30), `snapshot_http_401` (the bank
 refused a request with 401 / 403). If the first snapshot
 fails or runs out of time the login still completes and the stage is logged.
 
@@ -136,10 +136,15 @@ with `data: null`, and its data endpoints answer `codeRetour: 99`. Reading the c
 session into `UPSTREAM_UNAVAILABLE` (stage `snapshot_parse`), which tells the member the bank is down instead of
 asking for a new login.
 
+On the server and Desktop, an unexpected nonzero code on the session check itself
+means `UPSTREAM_UNAVAILABLE`. An unreadable code, missing `data` field or unexpected
+customer block type means `UPSTREAM_FORMAT_CHANGED`. Both stop the import before
+any account reads or cookie updates. The next sync can check the same session again.
+
 Lifetime seen live (one account, 2026-11-09): the session still answered after 12 idle minutes and was over
 after 24. Opening `/auth/login` with the stored cookies then showed the login form, so the PingFederate session
-was over too: only a new login renews a dead session. A sync that runs more than a quarter of an hour after the
-last one therefore needs the member again.
+was over too. The idle period can vary. Picsou waits for a confirmed expiry before
+asking the member to sign in again.
 
 ### After the login submit
 

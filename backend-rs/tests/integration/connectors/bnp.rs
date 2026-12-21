@@ -928,6 +928,36 @@ async fn verified_cookie_renewal_survives_failed_collection_for_both_brands() {
 }
 
 #[tokio::test]
+async fn inconclusive_checks_keep_the_original_session_for_the_next_import() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, owner) = admin(&app).await;
+    store_session(&app, BANK, owner, "original").await;
+
+    for code in ["UPSTREAM_UNAVAILABLE", "UPSTREAM_FORMAT_CHANGED"] {
+        sidecar.reset().await;
+        fail(&sidecar, "/accounts", 502, json!({"detail":code})).await;
+        let failed = sync(&app, &client).await;
+        assert_eq!(failed["lastSyncError"], code);
+        assert_eq!(failed["isActive"], true);
+        assert_eq!(sidecar.received_requests().await.unwrap().len(), 1);
+        assert_eq!(count(&app, "SELECT count(*) FROM account").await, 0);
+    }
+
+    sidecar.reset().await;
+    answer(&sidecar, "/accounts", json!({
+        "brand":"bnp", "accounts":[acct("new1", "CURRENT_ACCOUNT", "Compte", "45", None, None, vec![])]
+    })).await;
+    assert_eq!(sync(&app, &client).await["syncStatus"], "SUCCESS");
+    let calls = sidecar.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].body_json::<Value>().unwrap(),
+        json!({"sessionState":"original"})
+    );
+}
+
+#[tokio::test]
 async fn a_rejected_snapshot_keeps_the_renewal_for_the_next_daily_import() {
     let sidecar = MockServer::start().await;
     let app = app_with_sidecar(URL, &sidecar).await;
