@@ -1,18 +1,34 @@
 #!/usr/bin/env bash
-# Only tag the finished image for the launcher after all three builds succeed.
-# The default builder can resolve the two locally built intermediate images.
+# With no argument, keep the standalone image for the original alpha mode.
+# The isolated launcher builds one independently loadable image per engine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 registry=ghcr.io/cloeille/picsou-finance
 tag=${PICSOU_ALPHA_BASE_TAG:-latest}
-image=${PICSOU_ALPHA_IMAGE:-picsou-local:alpha}
+runtime=${1:-complete}
+case "$runtime" in
+    complete) default=picsou-local:alpha ;;
+    amex|camoufox|chromium) default=picsou-local:alpha-$runtime ;;
+    *) echo "Unknown alpha engine" >&2; exit 1 ;;
+esac
+image=${PICSOU_ALPHA_IMAGE:-$default}
 chromium="${image}-chromium"
 amex="${image}-amex"
 
-docker build --builder default --build-arg "SIDECAR_BASE=${PICSOU_CHROMIUM_BASE:-$registry/sidecar-chromium:$tag}" \
+# Reuse the Chromium adapter COPY list even without a Chromium payload.
+base=scratch
+if [[ $runtime == complete || $runtime == chromium ]]; then
+    base=${PICSOU_CHROMIUM_BASE:-$registry/sidecar-chromium:$tag}
+else
+    chromium="${image}-adapters"
+fi
+docker build --builder default --build-arg "SIDECAR_BASE=$base" \
     -t "$chromium" -f docker/Dockerfile.browser .
-docker build --builder default --build-arg "SIDECAR_BASE=${PICSOU_PYTHON_BASE:-$registry/sidecar-python:$tag}" \
-    -t "$amex" services/amex-auth
-docker build --builder default --build-arg "CHROMIUM_IMAGE=$chromium" --build-arg "AMEX_IMAGE=$amex" \
+if [[ $runtime == complete || $runtime == amex ]]; then
+    docker build --builder default --build-arg "SIDECAR_BASE=${PICSOU_PYTHON_BASE:-$registry/sidecar-python:$tag}" \
+        -t "$amex" services/amex-auth
+fi
+docker build --builder default --build-arg "RUNTIME=$runtime" \
+    --build-arg "CHROMIUM_IMAGE=$chromium" --build-arg "AMEX_IMAGE=$amex" \
     --build-arg "CAMOUFOX_IMAGE=${PICSOU_CAMOUFOX_BASE:-$registry/sidecar-camoufox:$tag}" \
     -t "$image" -f docker/Dockerfile.alpha .

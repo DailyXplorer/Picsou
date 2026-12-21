@@ -161,12 +161,59 @@ alpha_image() {
         version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' ../backend-rs/Cargo.toml | head -1)
         docker build --builder default --build-arg "APP_VERSION=$version-alpha.$revision" \
             -t "$image" -f Dockerfile ..
-    elif [[ $role == banks && -x ./build-alpha ]]; then
-        ./build-alpha
+    elif [[ $role != app && -x ./build-alpha ]]; then
+        PICSOU_ALPHA_IMAGE=$image ./build-alpha "$role"
     else
         fail "Missing $role image. Extract the complete alpha bundle."
     fi
     docker image inspect "$image" >/dev/null 2>&1 || fail "Missing local alpha image $image."
+}
+
+alpha_banks() {
+    # Older offline packages contain a single image. Never substitute it
+    # for a missing module in a modular package.
+    if [[ -f alpha-version && -f banks.tar.gz && ! -x ./build-alpha &&
+          ! -f camoufox.tar.gz && ! -f chromium.tar.gz && ! -f amex.tar.gz ]]; then
+        export PICSOU_ALPHA_IMAGE=picsou-local:banks-$revision
+        alpha_image banks "$PICSOU_ALPHA_IMAGE"
+        return
+    fi
+
+    # Reuse the same routes as the supervisor. AMEX needs system Firefox
+    # and policies, so it hosts the others when present. Camoufox needs
+    # Xvfb and can host Chromium. A Chromium-only group needs neither.
+    local bank engine selected image
+    local engines=,
+    for bank in "${banks[@]}"; do
+        if [[ $bank == amex ]]; then
+            engine=amex
+        elif grep -qi "^${bank//-/_}_AUTH_URL=" browser.env; then
+            engine=chromium
+        else
+            engine=camoufox
+        fi
+        engines+=$engine,
+    done
+    selected=
+    # Docker's overlay mount filename also contains the image tag.
+    export PICSOU_ALPHA_REVISION=${revision:0:12}
+    for engine in amex camoufox chromium; do
+        [[ $engines == *,"$engine",* ]] || continue
+        image=picsou-local:$engine-$PICSOU_ALPHA_REVISION
+        alpha_image "$engine" "$image"
+        if [[ -z $selected ]]; then
+            export PICSOU_ALPHA_IMAGE=$image
+        else
+            files+=(-f "compose.alpha-$engine.yml")
+        fi
+        selected=${selected:+$selected,}$engine
+    done
+    if [[ $selected == *,* ]]; then
+        # Reject unsupported Compose versions before persisting a selection
+        # that would also fail on the next start.
+        compose config --quiet || fail "Mixing engines requires Compose with read-only image mounts and subpaths."
+    fi
+    printf 'Browser engines  %s\n' "$selected"
 }
 
 up=(-d --no-build --wait)
@@ -178,13 +225,12 @@ if [[ $instance == alpha ]]; then
         revision=$(git -C .. rev-parse --short=12 HEAD) || fail "Use a Git checkout or the alpha bundle."
     fi
     [[ $revision =~ ^[0-9a-f]{12,40}$ ]] || fail "Invalid alpha revision."
-    export PICSOU_SINGLE_IMAGE=picsou-local:app-$revision PICSOU_ALPHA_IMAGE=picsou-local:banks-$revision
+    export PICSOU_SINGLE_IMAGE=picsou-local:app-$revision
     if [[ $action != remove ]]; then
         alpha_image app "$PICSOU_SINGLE_IMAGE"
-        if [[ -n $PICSOU_BROWSER_BANKS ]]; then alpha_image banks "$PICSOU_ALPHA_IMAGE"; fi
+        if [[ -n $PICSOU_BROWSER_BANKS ]]; then alpha_banks; fi
     fi
-fi
-if [[ $mode == alpha && -n $PICSOU_BROWSER_BANKS && $action != remove ]]; then
+elif [[ $mode == alpha && -n $PICSOU_BROWSER_BANKS && $action != remove ]]; then
     docker image inspect "${PICSOU_ALPHA_IMAGE:-picsou-local:alpha}" >/dev/null 2>&1 ||
         fail "Build the local alpha service first with ./docker/build-alpha."
 fi
@@ -196,6 +242,7 @@ if $removed_shared; then
     else
         running=$(compose ps -q browser)
         if [[ -n $running ]]; then
+            if [[ $instance == alpha ]]; then alpha_banks; fi
             compose up "${up[@]}" --no-deps browser
         else
             # A stopped container would still remember the removed bank.

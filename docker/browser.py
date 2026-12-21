@@ -25,7 +25,11 @@ class Adapter:
 
     @property
     def python(self) -> str:
-        return "/opt/fox/bin/python" if self.base == "camoufox" else sys.executable
+        if self.base == "camoufox":
+            return "/opt/fox/bin/python"
+        if self.base == "chromium" and Path("/opt/chrome/bin/python").exists():
+            return "/opt/chrome/bin/python"
+        return sys.executable
 
     @property
     def uid(self) -> int:

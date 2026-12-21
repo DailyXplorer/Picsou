@@ -4,6 +4,8 @@ Run on an idle test host with local image tags in PICSOU_RELEASE_TEST_IMAGE,
 PICSOU_TEST_BNP_IMAGE, PICSOU_TEST_REVOLUT_IMAGE and PICSOU_ALPHA_TEST_IMAGE.
 Print one JSON record per trial. Never attach a real installation or account.
 Use --app-only to measure the native connectors without any optional banks.
+Use --compare-modules with PICSOU_CAMOUFOX_TEST_IMAGE to compare the
+complete image against the single module for BNP and Revolut.
 """
 import argparse
 import json
@@ -111,12 +113,21 @@ def trial(folder, mode, app, banks, alpha):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app-only", action="store_true")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--app-only", action="store_true")
+    mode_group.add_argument("--compare-modules", action="store_true")
     args = parser.parse_args()
     app = os.environ["PICSOU_RELEASE_TEST_IMAGE"]
     if args.app_only:
         alpha, banks = "", {}
         sizes = {"native": image_size([app])}
+    elif args.compare_modules:
+        # Both services use exactly the same Compose topology and probes.
+        # Neither dedicated bank image participates in this comparison.
+        banks = {"bnp": app, "revolut": app}
+        images = {"complete": os.environ["PICSOU_ALPHA_TEST_IMAGE"],
+                  "camoufox": os.environ["PICSOU_CAMOUFOX_TEST_IMAGE"]}
+        sizes = {key: image_size([app, tag]) for key, tag in images.items()}
     else:
         alpha = os.environ["PICSOU_ALPHA_TEST_IMAGE"]
         banks = {key: os.environ[f"PICSOU_TEST_{key.upper()}_IMAGE"] for key in ("bnp", "revolut")}
@@ -125,5 +136,9 @@ if __name__ == "__main__":
         order = reversed(sizes) if pair % 2 else sizes
         for mode in order:
             with tempfile.TemporaryDirectory() as folder:
-                row = trial(Path(folder), mode, app, banks, alpha)
+                if args.compare_modules:
+                    row = trial(Path(folder), "alpha", app, banks, images[mode])
+                    row["mode"] = mode
+                else:
+                    row = trial(Path(folder), mode, app, banks, alpha)
                 print(json.dumps(dict(pair=pair + 1, image_mib=sizes[mode], **row)), flush=True)

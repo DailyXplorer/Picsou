@@ -1,0 +1,16 @@
+# Use the Chromium module's own Node driver and matching browser binaries.
+services:
+  browser:
+    volumes:
+      - type: image
+        source: picsou-local:chromium-${PICSOU_ALPHA_REVISION:?}
+        target: /cr/browser
+        read_only: true
+        image:
+          subpath: opt/playwright-browsers
+      - type: image
+        source: picsou-local:chromium-${PICSOU_ALPHA_REVISION:?}
+        target: /cr/driver
+        read_only: true
+        image:
+          subpath: usr/local/lib/python3.12/site-packages

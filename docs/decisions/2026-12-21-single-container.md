@@ -53,6 +53,23 @@ existing profile ownership. This may cost one more device approval. Shared
 workers still use one sidecar API key and a common kernel and network namespace.
 Separate containers remain the default for the interactive Firefox flows.
 
+The isolated alpha launcher selects a set of engines from the final bank
+selection. Each engine image can host the supervisor and every adapter.
+The host is AMEX when selected, then Camoufox, then Chromium. This keeps
+Mozilla's system packages and AMEX policies in their original image. The
+Camoufox host also has the libraries for Chromium.
+
+When a second engine is needed, Compose mounts only its browser and Python
+packages from its image, read-only. Each Playwright driver keeps its own
+virtual environment. Short mount paths avoid Docker's overlay filename
+limit. The supervisor still reserves every port, regardless of the host.
+Profile volumes and worker IDs survive a host change. Removing a bank
+neither deletes a profile nor evicts an image another project could use.
+
+Three reusable modules cover seven engine combinations. Publishing a full
+image for each combination would duplicate the build matrix. The original
+complete image remains available for installations without Docker image mounts.
+
 A direct bank can declare a search term in the connector catalog. The consent
 flow uses the selected country and institution from Enable Banking. The member
 initiates the search and chooses whether to authorise access. Never silently

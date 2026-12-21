@@ -71,8 +71,8 @@ jobs:
             compose-sidecar-build: [*workflows, 'services/**', 'docker/docker-compose.yml', 'docker/compose.sqlite.yml',
                                     'docker/picsou', 'docker/compose.browser.yml', 'docker/Dockerfile.browser',
                                     'docker/browser.*', 'docker/tests/browser_probe.py', 'docker/tests/test_deploy_single.py',
-                                    'docker/build-alpha', 'docker/Dockerfile.alpha', 'docker/compose.alpha.yml',
-                                    'docker/private-display', 'docker/firefox.env', 'docker/tests/test_alpha.py']
+                                    'docker/build-alpha', 'docker/Dockerfile.alpha', 'docker/compose.alpha*.yml',
+                                    'docker/private-display', 'docker/firefox.env', 'docker/tests/test_alpha*.py']
             # The shell links the backend: Linux verifies that on every backend PR, while
             # Windows and macOS run on PRs only when desktop, its Python/Playwright pins or
             # the shared sidecar libraries bundled on desktop change (and on every push to main).
@@ -760,7 +760,14 @@ jobs:
           PICSOU_ALPHA_TEST_IMAGE: picsou-local:alpha
         run: |
           ./docker/build-alpha
-          python3 -m pytest -q docker/tests/test_alpha.py
+          # This job only builds browser images. The fixture runs the
+          # existing idle app stand-in on the same Compose network.
+          export PICSOU_ALPHA_MODULE_TEST_REVISION=${GITHUB_SHA:0:12}
+          docker tag "$PICSOU_ALPHA_TEST_IMAGE" "picsou-local:app-$PICSOU_ALPHA_MODULE_TEST_REVISION"
+          for engine in camoufox chromium amex; do
+            PICSOU_ALPHA_IMAGE="picsou-local:$engine-$PICSOU_ALPHA_MODULE_TEST_REVISION" ./docker/build-alpha "$engine"
+          done
+          python3 -m pytest -q docker/tests/test_alpha.py docker/tests/test_alpha_modules.py
       - name: Tear down without a profile
         run: docker compose -f docker/docker-compose.yml down --volumes --remove-orphans
 

@@ -1,0 +1,16 @@
+# The AMEX host keeps its policies and profiles outside these read-only mounts.
+services:
+  browser:
+    volumes:
+      - type: image
+        source: picsou-local:camoufox-${PICSOU_ALPHA_REVISION:?}
+        target: /fx/browser
+        read_only: true
+        image:
+          subpath: opt/camoufox-cache
+      - type: image
+        source: picsou-local:camoufox-${PICSOU_ALPHA_REVISION:?}
+        target: /fx/driver
+        read_only: true
+        image:
+          subpath: usr/local/lib/python3.12/site-packages

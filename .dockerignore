@@ -13,6 +13,7 @@ docs/
 e2e/
 secrets/
 docker/secrets/
+docker/*.tar.gz
 docker/.env*
 docker/Dockerfile
 docker-compose*.yml

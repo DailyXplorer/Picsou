@@ -325,14 +325,30 @@ It ignores the personal launcher's image and port overrides. Set
 `PICSOU_ALPHA_BIND` to change the address. Keep the directory and its secrets
 private. Use the same directory for all commands.
 
-Both images carry the same revision tag. A prebuilt package contains
-`docker/alpha-version`, `docker/app.tar.gz` and `docker/banks.tar.gz`.
-Docker loads missing images on demand. A source package contains the revision
-and build inputs instead. Building requires BuildKit, network access and room
+The launcher reads `docker/alpha-version` in a package and uses the Git
+revision in a checkout. It loads `docker/app.tar.gz` and the selected
+modules on demand. If an archive is absent, it can build from the bundled
+sources. Building requires BuildKit, network access and room
 for the Rust and browser layers. `PICSOU_ALPHA_BASE_TAG` selects the published
 Python and browser bases. A Git checkout rebuilds through the Docker cache
 on each start to pick up local changes. Compose never pulls a release app
 for the `alpha` command.
+
+| Banks | Module archive |
+| --- | --- |
+| BNP Paribas, Hello bank!, Revolut, Bricks, La Première Brique | `camoufox.tar.gz` |
+| American Express | `amex.tar.gz` |
+| Amundi, Banque Populaire, Bourse Direct, Caisse d’Épargne, CORUM, Fortuneo, La Banque Postale, Trade Republic | `chromium.tar.gz` |
+
+BNP and Revolut use only Camoufox. Adding Trade Republic mounts Chromium
+read-only inside the same browser container. Mixing engines requires Docker
+and Compose with image mounts and subpaths. The tested host used Docker
+29.1.3 and Compose 2.40.3. Removing the last bank for an engine detaches
+it. Docker keeps downloaded images in its cache. A stopped project stays
+stopped when you remove a bank.
+
+Older offline packages use a single `docker/banks.tar.gz` for all engines.
+Keep those packages separate from modular packages.
 
 The older `PICSOU_BROWSER_MODE=alpha` option changes only the browser service.
 To try it on an existing **test** installation, build the browser image with
@@ -363,7 +379,7 @@ an empty data volume and no live bank traffic.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | App alone | 1 | 6.05 | 7.44 | 0.000 | 146.74 |
 | BNP and Revolut in separate services | 3 | 6.19 | 184.05 | 0.418 | 2115.29 |
-| BNP and Revolut in the alpha service | 2 | 6.24 | 204.09 | 0.425 | 3468.12 |
+| BNP and Revolut in the original complete alpha | 2 | 6.24 | 204.09 | 0.425 | 3468.12 |
 
 Values are medians. Startup ends when Compose reports healthy and includes
 the health-check interval. RAM excludes inactive file cache. Each run samples
@@ -373,7 +389,7 @@ was observed for the app alone in those brief samples. Image size
 counts uncompressed Docker layer chains once per deployment, excluding build
 cache and volumes.
 
-The alpha simplifies deployment. It retains a supervisor and both bank workers
+The original alpha retains a supervisor and both bank workers
 and ships Chromium, Camoufox and Firefox even for these two Camoufox banks.
 Idle RAM ranged from 184.01 to 199.67 MiB for dedicated services and 204.00
 to 204.23 MiB for the alpha. CPU and startup ranges overlapped. These results
@@ -383,6 +399,26 @@ Run `python3 docker/tests/benchmark_alpha.py` with the four local image
 variables listed in that script. Use `--app-only` for the native baseline.
 The script needs a local Linux Docker socket, Compose, curl and cgroup v2.
 It creates unique projects and deletes only their disposable volumes.
+
+#### Camoufox module measurements
+
+Five more alternating pairs compared the complete alpha with the Camoufox
+module on the same host. Both used the same Rust app and two containers
+for BNP and Revolut. Each row gives the median and range.
+
+| Metric | Complete alpha | Camoufox module |
+| --- | ---: | ---: |
+| Uncompressed layers, app included | 3467.73 MiB in every run | 2117.96 MiB in every run |
+| Ready | 6.38 s (6.16 to 7.72) | 6.26 s (6.18 to 6.42) |
+| Idle RAM | 204.69 MiB (204.04 to 270.00) | 203.33 MiB (203.03 to 204.18) |
+| Idle CPU, one core | 0.476% (0.411 to 0.500) | 0.470% (0.456 to 0.522) |
+
+Omitting Chromium and Mozilla Firefox reduced the layer size by 38.9%.
+Timing, memory and CPU ranges overlapped. Both configurations ran the
+same two workers, and neither opened a bank session. Use
+`python3 docker/tests/benchmark_alpha.py --compare-modules` with
+`PICSOU_RELEASE_TEST_IMAGE`, `PICSOU_ALPHA_TEST_IMAGE` and
+`PICSOU_CAMOUFOX_TEST_IMAGE` set to the three local image tags.
 
 #### App image
 

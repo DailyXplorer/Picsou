@@ -24,6 +24,8 @@ def alpha(tmp_path):
         if path.name in ("picsou", "browser.env", "firefox.env") or path.name.startswith("compose."):
             shutil.copy(path, tmp_path)
     if IMAGE:
+        env["PICSOU_ALPHA_PROJECT"] = project
+        env["PICSOU_ALPHA_BIND"] = "127.0.0.1:0"
         env["PICSOU_ALPHA_IMAGE"] = IMAGE
         env["PICSOU_SINGLE_IMAGE"] = env.get("PICSOU_RELEASE_TEST_IMAGE", IMAGE)
         if not env.get("PICSOU_RELEASE_TEST_IMAGE"):
@@ -109,6 +111,7 @@ def test_packaged_alpha_uses_matching_images_and_persists_setup(alpha, tmp_path)
     run, project = alpha
     revision = os.environ["PICSOU_ALPHA_TEST_REVISION"]
     (tmp_path / "alpha-version").write_text(revision + "\n")
+    (tmp_path / "banks.tar.gz").touch()
     (tmp_path / ".env.single.local").write_text("APP_UNRELATED=1\n")
 
     def launch(*args):
@@ -221,3 +224,51 @@ def test_all_optional_banks_in_one_service(alpha):
     run("docker", "exec", containers()["browser"], "python", "-I", "-c", probe, "bnp")
     run("./picsou", "remove", "bnp")
     assert set(containers()) == {"app"}
+
+
+@pytest.mark.skipif(not IMAGE or not os.getenv("PICSOU_ALPHA_MODULE_TEST_REVISION"), reason="Needs three module images")
+def test_switch_engines_without_restarting_the_app(alpha, tmp_path):
+    run, project = alpha
+    (tmp_path / "alpha-version").write_text(os.environ["PICSOU_ALPHA_MODULE_TEST_REVISION"])
+
+    def services():
+        rows = run("docker", "ps", "--filter", f"label=com.docker.compose.project={project}",
+                   "--format", '{{.Label "com.docker.compose.service"}} {{.ID}}')
+        return dict(line.split() for line in rows.splitlines())
+
+    def change(action, *banks):
+        run("./picsou", "alpha", action, *banks)
+        if action == "add":
+            selected.update(banks)
+        elif action == "remove":
+            selected.difference_update(banks)
+        live = services()
+        assert live == {"app": app, "browser": live["browser"]}
+        browser = live["browser"]
+        run("docker", "exec", browser, "python", "-I", "-c", probe, *sorted(selected))
+        for users, path in (({"amex"}, "/usr/bin/firefox"), ({"tr"}, "/opt/playwright-browsers"),
+                            ({"bnp", "revolut"}, "/opt/camoufox-cache")):
+            expected = "present" if users & selected else "absent"
+            assert run("docker", "exec", browser, "sh", "-c",
+                       'if [ -e "$1" ]; then echo present; else echo absent; fi', "probe", path) == expected
+        return browser
+
+    selected = set()
+    probe = (ROOT / "docker/tests/browser_probe.py").read_text()
+    run("./picsou", "alpha", "up")
+    app = services()["app"]
+    browser = change("add", "bnp", "revolut")
+    run("docker", "exec", "-u", "999", browser, "touch", "/data/revolut-profiles/synthetic")
+    change("add", "tr")
+    browser = change("add", "amex")
+    run("docker", "exec", "-u", "999", browser, "test", "-f", "/data/revolut-profiles/synthetic")
+    run("docker", "exec", "-u", "8013", browser, "touch", "/profiles/amex/synthetic")
+    change("remove", "tr")
+    change("remove", "bnp", "revolut")
+    change("add", "tr")
+    change("remove", "amex")
+    browser = change("add", "amex", "bnp", "revolut")
+    run("docker", "exec", "-u", "8013", browser, "test", "-f", "/profiles/amex/synthetic")
+    run("docker", "exec", "-u", "999", browser, "test", "-f", "/data/revolut-profiles/synthetic")
+    run("./picsou", "alpha", "remove", *sorted(selected))
+    assert services() == {"app": app}
