@@ -4,6 +4,8 @@ import os
 import shutil
 import subprocess
 import uuid
+import urllib.request
+from http.cookiejar import CookieJar
 from pathlib import Path
 
 import pytest
@@ -53,6 +55,126 @@ def test_alpha_accepts_a_saved_selection_without_starting_docker(alpha, tmp_path
     run("./picsou", "remove", "tr")
     assert "bnp,amex" in run("./picsou", "list")
     assert "PICSOU_BROWSER_MODE=alpha" in state.read_text().splitlines()[2:]
+
+
+def test_alpha_command_isolates_the_saved_selection(alpha, tmp_path):
+    run, _ = alpha
+    (tmp_path / "alpha-version").write_text("a" * 12)
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    single = secrets / "single.env"
+    single.write_text("COMPOSE_PROFILES=bricks\n")
+    (secrets / "alpha.env").write_text(
+        "APP_SIDECAR_API_KEY=" + "a" * 64 + "\nPICSOU_BROWSER_MODE=alpha\nCOMPOSE_PROFILES=bnp\n")
+    assert "Enabled  bnp" in run("./picsou", "alpha", "list")
+    run("./picsou", "alpha", "remove", "tr")
+    assert single.read_text() == "COMPOSE_PROFILES=bricks\n"
+    assert "Enabled  bricks" in run("./picsou", "list")
+
+
+def test_alpha_bundle_loads_only_selected_images_and_never_pulls(alpha, tmp_path):
+    run, _ = alpha
+    revision = "a" * 12
+    (tmp_path / "alpha-version").write_text(revision)
+    (tmp_path / "app.tar.gz").touch()
+    (tmp_path / "banks.tar.gz").touch()
+    # Keep real Compose validation. Replace only operations on the daemon
+    # so the offline path also runs in CI without a Rust release image.
+    stub = tmp_path / "docker"
+    stub.write_text("""#!/bin/sh
+set -eu
+case "$*" in
+    *"config --services") exec "$REAL_DOCKER" "$@" ;;
+    "image inspect picsou-local:"*) test -e "${3#*:}" ;;
+    "image load --input "*) touch "${4%.tar.gz}-$REVISION" ;;
+    *"up -d --no-build --wait --pull never") echo "$PICSOU_SINGLE_IMAGE $PICSOU_ALPHA_IMAGE" ;;
+    *) exit 2 ;;
+esac
+""")
+    stub.chmod(0o700)
+
+    def launch(*args):
+        return run("env", f"PATH={tmp_path}:{os.environ['PATH']}", f"REAL_DOCKER={shutil.which('docker')}",
+                   f"REVISION={revision}", "./picsou", "alpha", *args)
+
+    assert f"picsou-local:app-{revision}" in launch("up")
+    assert (tmp_path / f"app-{revision}").exists()
+    assert not (tmp_path / f"banks-{revision}").exists()
+    assert f"picsou-local:banks-{revision}" in launch("add", "bnp")
+    assert (tmp_path / f"banks-{revision}").exists()
+
+
+@pytest.mark.skipif(not os.getenv("PICSOU_ALPHA_TEST_REVISION"), reason="Needs a packaged pair of images")
+def test_packaged_alpha_uses_matching_images_and_persists_setup(alpha, tmp_path):
+    run, project = alpha
+    revision = os.environ["PICSOU_ALPHA_TEST_REVISION"]
+    (tmp_path / "alpha-version").write_text(revision + "\n")
+    (tmp_path / ".env.single.local").write_text("APP_UNRELATED=1\n")
+
+    def launch(*args):
+        return run("env", f"PICSOU_ALPHA_PROJECT={project}", "PICSOU_ALPHA_BIND=127.0.0.1:0",
+                   "./picsou", "alpha", *args)
+
+    def setup(first):
+        app = run("docker", "compose", "-p", project, "-f", "compose.sqlite.yml", "ps", "-q", "app")
+        host = run("docker", "port", app, "8080/tcp")
+        assert host.startswith("127.0.0.1:")
+        origin = "http://" + host
+        client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+
+        def request(path, data=None):
+            req = urllib.request.Request(origin + path, data=data,
+                                         headers={"Origin": origin, "Content-Type": "application/json"})
+            with client.open(req, timeout=10) as response:
+                return response.read()
+
+        assert b"<html" in request("/")
+        assert json.loads(request("/api/setup/status"))["needsSetup"] is first
+        if first:
+            request("/api/setup/admin", json.dumps({"username": "demo-admin", "password": uuid.uuid4().hex}).encode())
+            request("/api/setup/complete", b"")
+        return app
+
+    launch("up")
+    app = setup(True)
+    launch("add", "bnp", "revolut")
+    assert setup(False) == app
+    rows = run("docker", "ps", "--filter", f"label=com.docker.compose.project={project}",
+               "--format", "{{.Image}}").splitlines()
+    assert sorted(rows) == [f"picsou-local:app-{revision}", f"picsou-local:banks-{revision}"]
+    config = json.loads(run("docker", "inspect", app))[0]["Config"]
+    assert "APP_UNRELATED=1" not in config["Env"]
+    assert not (tmp_path / "secrets/single.env").exists()
+    launch("remove", "bnp")
+    assert "Enabled  revolut" in launch("list")
+    launch("add", "bnp")
+    launch("stop")
+    launch("up")
+    setup(False)
+    assert "Enabled  revolut,bnp" in launch("list")
+
+
+@pytest.mark.skipif(not IMAGE, reason="Needs the built alpha image")
+def test_camoufox_renders_offline_as_revolut(alpha):
+    run, _ = alpha
+    # Worker health only tests the HTTP server. Exercise both profile reuse
+    # and interactive rendering without a network or a member's profile.
+    smoke = ROOT / "services/base/smoke_camoufox.py"
+    probe = """
+import os, runpy, sys, tempfile
+sys.path.append("/app")
+from browser import Adapter, display
+os.environ["HOME"] = os.environ["TMPDIR"] = tempfile.mkdtemp()
+with display(Adapter("revolut", 8010, "camoufox")):
+    runpy.run_path("/smoke.py", run_name="__main__")
+"""
+    out = run("docker", "run", "--rm", "--init", "--network", "none", "--user", "999:8010",
+              "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+              "--shm-size=512m", "--tmpfs", "/tmp:mode=1777,nosuid,nodev,size=512m",
+              "--tmpfs", "/tmp/.X11-unix:mode=1777,nosuid,nodev,size=1m",
+              "-v", f"{smoke}:/smoke.py:ro", "--entrypoint", "/opt/fox/bin/python", IMAGE, "-I", "-c", probe)
+    assert "headless=True: OK" in out
+    assert "headless=False: OK" in out
 
 
 @pytest.mark.skipif(not IMAGE, reason="Needs the built alpha image")

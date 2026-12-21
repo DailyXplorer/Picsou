@@ -302,22 +302,41 @@ refuses any selection that would start a third container. Each bank keeps
 its own login, approval, session and import rules. Use this mode for testing
 with synthetic data. It has no published release image.
 
-On a fresh checkout with Docker BuildKit, run the following from the repository root.
+From a checkout or an extracted alpha package, run the following from its
+root. The first command is enough to start the app and both selected banks.
+Open [Picsou alpha](http://127.0.0.1:8088) and create a test administrator.
 
 ```bash
-./docker/build-alpha
-PICSOU_BROWSER_MODE=alpha ./docker/picsou add bnp revolut amex amundi
-./docker/picsou list
-./docker/picsou remove amex
+./docker/picsou alpha add bnp revolut
+./docker/picsou alpha list
+./docker/picsou alpha remove bnp revolut
+./docker/picsou alpha stop
+./docker/picsou alpha up
 ```
 
-The first command builds the service locally. It downloads the three browser
-and Python base images and needs substantial disk space. Set `PICSOU_ALPHA_BASE_TAG`
-to select the same published tag for all three. Rerun the build after changing
-the checkout. Only selected banks start workers. With no optional bank enabled,
-only the app runs.
+Use `./docker/picsou alpha up` first for the app alone. The six native
+connectors work without the browser image. Adding the first optional bank
+loads the second image. Removing the last one stops the browser service.
+Stopping the project preserves its volumes and selection.
 
-To try the alpha on an existing **test** installation, stop it first and run
+The `alpha` command uses the `picsou-alpha` Compose project, the loopback
+address above, `docker/secrets/alpha.env` and optional `docker/.env.alpha.local`.
+It ignores the personal launcher's image and port overrides. Set
+`PICSOU_ALPHA_BIND` to change the address. Keep the directory and its secrets
+private. Use the same directory for all commands.
+
+Both images carry the same revision tag. A prebuilt package contains
+`docker/alpha-version`, `docker/app.tar.gz` and `docker/banks.tar.gz`.
+Docker loads missing images on demand. A source package contains the revision
+and build inputs instead. Building requires BuildKit, network access and room
+for the Rust and browser layers. `PICSOU_ALPHA_BASE_TAG` selects the published
+Python and browser bases. A Git checkout rebuilds through the Docker cache
+on each start to pick up local changes. Compose never pulls a release app
+for the `alpha` command.
+
+The older `PICSOU_BROWSER_MODE=alpha` option changes only the browser service.
+To try it on an existing **test** installation, build the browser image with
+`./docker/build-alpha`, stop the test installation and run
 `PICSOU_BROWSER_MODE=alpha ./docker/picsou up`. The app database and saved
 selection stay in the same project. The alpha has its own `alpha-revolut` and
 `alpha-amex` volumes for trusted browser profiles. They start empty, so either

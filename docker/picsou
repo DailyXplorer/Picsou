@@ -4,10 +4,21 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
-state=secrets/single.env
+instance=single
 project=${PICSOU_SINGLE_PROJECT:-picsou-single}
 export PICSOU_HTTP_BIND=${PICSOU_HTTP_BIND:-127.0.0.1:8080}
-export PICSOU_APP_ENV_FILE=.env.single.local APP_NATIVE_SIDECARS=true
+if [[ ${1:-} == alpha ]]; then
+    shift
+    # Keep a trial installation independent of the existing personal stack,
+    # including its selection, application settings, port and named volumes.
+    instance=alpha
+    project=${PICSOU_ALPHA_PROJECT:-picsou-alpha}
+    export PICSOU_HTTP_BIND=${PICSOU_ALPHA_BIND:-127.0.0.1:8088}
+    export PICSOU_BROWSER_MODE=alpha
+fi
+state=secrets/$instance.env
+lock=secrets/$instance.lock
+export PICSOU_APP_ENV_FILE=.env.$instance.local APP_NATIVE_SIDECARS=true
 unset COMPOSE_PROFILES APP_SIDECAR_API_KEY PICSOU_BROWSER_BANKS
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -21,7 +32,7 @@ if (( $# )); then shift; fi
 case "$action" in
     up|stop|list) (( $# == 0 )) || fail "Use ./docker/picsou add BANK ... to enable banks." ;;
     add|remove) (( $# > 0 )) || fail "Choose at least one bank. See ./docker/picsou list." ;;
-    *) fail "Usage: ./picsou [up|stop|list|add BANK ...|remove BANK ...]" ;;
+    *) fail "Usage: ./picsou [alpha] [up|stop|list|add BANK ...|remove BANK ...]" ;;
 esac
 
 # Only runtime services can be selected. The shared build images also
@@ -44,8 +55,8 @@ done
 
 mkdir -p secrets
 # Never let two invocations choose different keys for the same project.
-mkdir secrets/single.lock 2>/dev/null || fail "Another Picsou command holds secrets/single.lock."
-trap 'rm -f secrets/single.lock/next; rmdir secrets/single.lock' EXIT
+mkdir "$lock" 2>/dev/null || fail "Another Picsou command holds $lock."
+trap 'rm -f "$lock/next"; rmdir "$lock"' EXIT
 mode=${PICSOU_BROWSER_MODE:-shared}
 shared=
 if [[ -f $state ]]; then
@@ -54,6 +65,7 @@ if [[ -f $state ]]; then
     # their isolation or leave a second copy of a connector running.
     previous=$(sed -n 's/^PICSOU_BROWSER_MODE=//p' "$state")
     previous=${previous:-dedicated}
+    [[ $instance != alpha || $previous == alpha ]] || fail "Invalid mode in $state."
     if [[ ($action == up || $action == add) && $mode != "$previous" && -n ${PICSOU_BROWSER_MODE:-} ]]; then
         existing=$(compose --profile '*' ps -aq)
         [[ -z $existing ]] || fail "Run ./docker/picsou stop before changing the browser mode."
@@ -133,6 +145,45 @@ if [[ -n $PICSOU_BROWSER_BANKS ]]; then
     COMPOSE_PROFILES=${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}browser
 fi
 export COMPOSE_PROFILES PICSOU_BROWSER_BANKS
+
+# The source bundle and offline bundle carry the same revision marker.
+# A checkout uses HEAD and lets BuildKit track local changes. Never fall
+# back to the published app when testing an unreleased bank worker.
+alpha_image() {
+    local role=$1 image=$2
+    if [[ -f alpha-version ]] && docker image inspect "$image" >/dev/null 2>&1; then
+        return
+    fi
+    if [[ -f alpha-version && -f $role.tar.gz ]]; then
+        docker image load --input "$role.tar.gz"
+    elif [[ $role == app && -f ../backend-rs/Cargo.toml ]]; then
+        local version
+        version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' ../backend-rs/Cargo.toml | head -1)
+        docker build --builder default --build-arg "APP_VERSION=$version-alpha.$revision" \
+            -t "$image" -f Dockerfile ..
+    elif [[ $role == banks && -x ./build-alpha ]]; then
+        ./build-alpha
+    else
+        fail "Missing $role image. Extract the complete alpha bundle."
+    fi
+    docker image inspect "$image" >/dev/null 2>&1 || fail "Missing local alpha image $image."
+}
+
+up=(-d --no-build --wait)
+if [[ $instance == alpha ]]; then
+    up+=(--pull never)
+    if [[ -f alpha-version ]]; then
+        revision=$(cat alpha-version)
+    else
+        revision=$(git -C .. rev-parse --short=12 HEAD) || fail "Use a Git checkout or the alpha bundle."
+    fi
+    [[ $revision =~ ^[0-9a-f]{12,40}$ ]] || fail "Invalid alpha revision."
+    export PICSOU_SINGLE_IMAGE=picsou-local:app-$revision PICSOU_ALPHA_IMAGE=picsou-local:banks-$revision
+    if [[ $action != remove ]]; then
+        alpha_image app "$PICSOU_SINGLE_IMAGE"
+        if [[ -n $PICSOU_BROWSER_BANKS ]]; then alpha_image banks "$PICSOU_ALPHA_IMAGE"; fi
+    fi
+fi
 if [[ $mode == alpha && -n $PICSOU_BROWSER_BANKS && $action != remove ]]; then
     docker image inspect "${PICSOU_ALPHA_IMAGE:-picsou-local:alpha}" >/dev/null 2>&1 ||
         fail "Build the local alpha service first with ./docker/build-alpha."
@@ -145,7 +196,7 @@ if $removed_shared; then
     else
         running=$(compose ps -q browser)
         if [[ -n $running ]]; then
-            compose up -d --no-build --no-deps --wait browser
+            compose up "${up[@]}" --no-deps browser
         else
             # A stopped container would still remember the removed bank.
             compose rm --force browser
@@ -155,10 +206,10 @@ fi
 
 # Persist the desired selection before pulling images so a plain up can retry.
 printf 'APP_SIDECAR_API_KEY=%s\nCOMPOSE_PROFILES=%s\nPICSOU_BROWSER_MODE=%s\n' \
-    "$key" "$profiles" "$mode" > secrets/single.lock/next
-mv secrets/single.lock/next "$state"
+    "$key" "$profiles" "$mode" > "$lock/next"
+mv "$lock/next" "$state"
 env_file=$state
 if [[ $action != remove ]]; then
-    compose up -d --no-build --wait
+    compose up "${up[@]}"
     printf 'Picsou is ready at http://%s\n' "$PICSOU_HTTP_BIND"
 fi
