@@ -1,10 +1,10 @@
 # Feature: Docker deployment
 
-> Last updated: 2026-12-14
+> Last updated: 2026-12-21
 
 ## Context
 
-Picsou deploys with Docker Compose using either `docker/docker-compose.yml` (PostgreSQL 16, optional Caddy TLS, and up to 17 opt-in authentication sidecars) or `docker/compose.sqlite.yml` (embedded SQLite, single container by default with `APP_NATIVE_SIDECARS=true`, plus the 11 opt-in browser-based sidecars). Both stacks share the same sidecar images and profiles:
+Picsou deploys with Docker Compose using either `docker/docker-compose.yml` (PostgreSQL 16, optional Caddy TLS, and opt-in authentication sidecars) or `docker/compose.sqlite.yml` (embedded SQLite, single container by default with `APP_NATIVE_SIDECARS=true`, plus optional browser services). Both stacks share the same sidecar images and profiles:
 - **`picsou:latest`** — main app: frontend + backend in one process (the Rust backend serves the SPA), no Python, no nginx. Published to GHCR as `ghcr.io/cloeille/picsou-finance`.
 - **`docker-tr-auth`** — Trade Republic auth sidecar: headless Chromium + Python/uvicorn. Published to GHCR as `ghcr.io/cloeille/picsou-finance/tr-auth`.
 - **`bourse-direct-auth`** — isolated Bourse Direct login/2FA sidecar, published to GHCR as `ghcr.io/cloeille/picsou-finance/bourse-direct-auth` and reachable only on the Compose network.
@@ -224,6 +224,51 @@ The Helm chart cannot split networks; its `picsou-amex-auth` NetworkPolicy has a
 instead (DNS, then TCP 443 to the public internet, with private, link-local, CGNAT and loopback
 ranges excluded).
 
+### Personal installation
+
+From a fresh checkout, run `./docker/picsou` with Bash, OpenSSL and Docker
+Compose v2.24 or newer. The launcher uses the [SQLite Compose stack](#sqlite-compose-stack-dockercomposesqliteyml)
+and binds to `127.0.0.1:8080`. It waits for the app's health check. Set
+`PICSOU_HTTP_BIND=127.0.0.1:8081` in your shell to use another local port.
+Keep the same setting for subsequent commands.
+
+| Command | Effect |
+|---|---|
+| `./docker/picsou list` | Show built-in, selected and available connectors. |
+| `./docker/picsou add bnp revolut` | Start both browser services alongside the main app. Sign in separately in Picsou. |
+| `./docker/picsou remove bnp` | Stop and remove the BNP service. Its imported accounts and the other connectors remain. |
+| `./docker/picsou stop` | Remove the project's containers and networks while keeping named volumes. |
+| `./docker/picsou up` | Start the app and restore the selected services. |
+
+The default Compose project is `picsou-single`. Its `picsou-single_picsou_data`
+volume holds the database, encryption key, JWT secret and optional Enable Banking key.
+Back it up with the app stopped. Protect the browser volumes as sensitive data too.
+Removing a service leaves its profile on disk. Use the bank's disconnect action in
+Picsou before removing the service to forget a connection.
+
+Keep `docker/secrets/single.env` private. The launcher writes the selection and
+shared key there with owner-only permissions. Git and the Docker build context
+exclude it. Optional app settings belong in `docker/.env.single.local`.
+The launcher ignores the standard stack's `docker/.env`. A failed pull leaves
+the desired selection in place so you can retry with `./docker/picsou up`.
+Use the original instructions for an existing Compose installation. Switching
+projects does not copy a PostgreSQL or SQLite database.
+
+For a local build, use a separate image tag and keep the exported variable for
+every launcher command in that shell.
+
+```bash
+export PICSOU_SINGLE_IMAGE=picsou-local:single
+docker build -f docker/Dockerfile -t "$PICSOU_SINGLE_IMAGE" .
+./docker/picsou up
+```
+
+To update the published app, back up the volume first, pull the new image with
+`docker pull ghcr.io/cloeille/picsou-finance:latest` and run `./docker/picsou up`
+with `PICSOU_SINGLE_IMAGE` unset. Check release compatibility for the selected
+bank images. The [design decision](../decisions/2026-12-21-single-container.md)
+explains why browser processes have their own containers.
+
 ### Opt-in connectors — Compose profiles
 
 No connector runs by default. Each `*-auth` service has two profiles: its own name without
@@ -267,7 +312,8 @@ connector.
 `APP_NATIVE_SIDECARS=true` does **not** cover browser-based connectors — including Trade Republic (`tr-auth`, Chromium). To sync any browser-based connector on SQLite, enable its Compose profile in `COMPOSE_PROFILES` (or `all-connectors`) and set `APP_SIDECAR_API_KEY` in `docker/.env`:
 
 - **Chromium profiles (8):** `amundi`, `banque-populaire`, `bourse-direct`, `caisse-epargne`, `corum`, `fortuneo`, `lbp`, `tr` (Trade Republic)
-- **Camoufox profiles (3):** `amex`, `bnp`, `revolut`
+- **Camoufox profiles (4):** `bnp`, `bricks`, `premiere-brique`, `revolut`
+- **Firefox with VNC:** `amex`
 
 With no profile set, `docker compose -f docker/compose.sqlite.yml up -d` starts only the `app` container. Sidecar URLs still come from `backend-rs/src/sidecars.tsv` (for example `TR_AUTH_URL` defaults to `http://tr-auth:8001` on the Compose `default` network). Compose passes `APP_SIDECAR_API_KEY` to `app` and to each sidecar, and `app` sends it in the `X-Picsou-Sidecar-Key` header. Unlike `docker/docker-compose.yml`, `docker/compose.sqlite.yml` has no `fortuneo-auth-net` / `fortuneo-egress` split, and its `app` declares only `default` and `amex-auth-net` under `networks:`: `fortuneo-auth` stays on the Compose `default` network like the other browser sidecars, `amex-auth` is the exception (its own `amex-auth-net` / `amex-egress` pair), and `revolut-auth` keeps the `revolut_profiles` volume. If a Compose override places `app` on an external reverse-proxy network (such as `proxy`) and enables a browser connector profile, keep `default` and `amex-auth-net` in the override (`networks: [default, amex-auth-net, proxy]`) so `app` can still reach the sidecars, and point the proxy at the right network (for Traefik, the `traefik.docker.network` label), since `app` is then on three.
 

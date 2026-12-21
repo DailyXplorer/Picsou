@@ -113,6 +113,7 @@
 | 2026-12-14 | [La Première Brique loans as the lines of one account](./decisions/2026-12-14-premiere-brique-one-account.md) | Proposed |
 | 2026-12-14 | [Crowdfunding loans stored per account, read under `/api/accounts/{id}`](./decisions/2026-12-14-crowdfunding-loans.md) | Proposed |
 | 2026-12-16 | [Redesign the interface on Astryx, with Hubot Sans and Libre Franklin](./decisions/2026-12-16-astryx-redesign.md) | Active |
+| 2026-12-21 | [Run the SQLite app with optional bank services](./decisions/2026-12-21-single-container.md) | Active |
 
 ## Feature notes
 
@@ -140,7 +141,7 @@
 | Favourite accounts on the dashboard | 2026-12-16 | [dashboard-favourite-accounts.md](./features/dashboard-favourite-accounts.md) |
 | Theme (dark / light / system) + theme-adaptive rendering | 2026-12-16 | [theme-persistence.md](./features/theme-persistence.md) |
 | Dashboard — Time range isolation | 2026-12-16 | [dashboard-time-range-isolation.md](./features/dashboard-time-range-isolation.md) |
-| Bank sync | 2026-12-14 | [bank-sync.md](./features/bank-sync.md) |
+| Bank sync | 2026-12-21 | [bank-sync.md](./features/bank-sync.md) |
 | SimpleFIN sync | 2026-10-04 | [simplefin-sync.md](./features/simplefin-sync.md) |
 | Wise jars | 2026-11-03 | [wise-jars.md](./features/wise-jars.md) |
 | Budget & Cashflow | 2026-12-13 | [budget.md](./features/budget.md) |
@@ -189,12 +190,12 @@
 | Logos on account cards (catalog-resolved, bundled, wallet picker, property kind) | 2026-12-16 | [bank-logos.md](./features/bank-logos.md) |
 | Logos beside holding tickers (crypto: batched CoinGecko lookup; shares/ETFs: Yahoo quote page, stored in PostgreSQL) | 2026-12-16 | [holding-logos.md](./features/holding-logos.md) |
 | La Banque Postale sync (sidecar replacing Enable Banking) | 2026-12-15 | [la-banque-postale.md](./features/la-banque-postale.md) |
-| BNP Paribas / Hello bank! sync (sidecar, unverified) | 2026-12-15 | [bnp-paribas.md](./features/bnp-paribas.md) |
+| BNP Paribas / Hello bank! sync (sidecar, unverified) | 2026-12-21 | [bnp-paribas.md](./features/bnp-paribas.md) |
 | Crédit Agricole sidecar (keypad + SécuriPass or SMS login, synthesis balances; not wired yet) | 2026-12-18 | [credit-agricole.md](./features/credit-agricole.md) |
 | Add Account modal (unified sync + manual) | 2026-11-28 | [add-account-modal.md](./features/add-account-modal.md) |
 | Account visibility (hidden accounts, `/sync` “All current accounts” tab) | 2026-07-15 | [account-visibility.md](./features/account-visibility.md) |
 | Restore soft-deleted accounts | 2026-12-16 | [account-restore.md](./features/account-restore.md) |
-| Docker deployment and migration-safe releases | 2026-12-14 | [docker-deployment.md](./features/docker-deployment.md) |
+| Docker deployment and migration-safe releases | 2026-12-21 | [docker-deployment.md](./features/docker-deployment.md) |
 | Production release backup, preflight, migration and rollback | 2026-10-08 | [release-deployment.md](./features/release-deployment.md) |
 | Kubernetes deployment (Helm chart) | 2026-11-30 | [helm-chart.md](./features/helm-chart.md) |
 | Navigation and web app installation | 2026-12-20 | [sidebar-navigation.md](./features/sidebar-navigation.md) |
@@ -227,7 +228,7 @@
 | Opt-in anonymous telemetry & privacy (GlitchTip) | 2026-10-05 | [telemetry.md](./features/telemetry.md) |
 | Account spreadsheet export (xlsx) | 2026-08-18 | [account-xlsx-export.md](./features/account-xlsx-export.md) |
 | Revolut pockets (reconstruction from PSD2 internal-transfer rows) (removed, 2026-07-14) | 2026-06-28 | [revolut-pockets.md](./features/revolut-pockets.md) |
-| Revolut sidecar (assisted-enrolment login connector) | 2026-12-14 | [revolut-sidecar.md](./features/revolut-sidecar.md) |
+| Revolut sidecar (assisted-enrolment login connector) | 2026-12-21 | [revolut-sidecar.md](./features/revolut-sidecar.md) |
 | Dividend forecast (shares, ETFs, SCPI) as upcoming capital income | 2026-11-05 | [dividend-forecast.md](./features/dividend-forecast.md) |
 
 ## Lessons

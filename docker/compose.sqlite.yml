@@ -18,7 +18,7 @@
 
 services:
   app:
-    image: ghcr.io/cloeille/picsou-finance:latest
+    image: ${PICSOU_SINGLE_IMAGE:-ghcr.io/cloeille/picsou-finance:latest}
     build:
       context: ..
       dockerfile: docker/Dockerfile
@@ -27,9 +27,9 @@ services:
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     ports:
-      - "8080:8080"
+      - "${PICSOU_HTTP_BIND:-8080}:8080"
     env_file:
-      - path: .env
+      - path: ${PICSOU_APP_ENV_FILE:-.env}
         required: false
     volumes:
       # The container runs as uid 1000. The default named volume `picsou_data` works out of the

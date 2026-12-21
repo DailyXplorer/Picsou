@@ -125,7 +125,7 @@ Modules, data flows and key constraints: [docs/ARCHITECTURE.md](docs/ARCHITECTUR
 
 ### Prerequisites
 
-- [Docker](https://docs.docker.com/get-docker/) & Docker Compose v2.17+ (v2.33+ to build the sidecars from source with `--build`)
+- [Docker](https://docs.docker.com/get-docker/) & Docker Compose v2.24+ (v2.33+ to build the sidecars from source with `--build`)
 - (Optional) An [Enable Banking](https://enablebanking.com/) account for bank sync (in restricted mode, link each bank's accounts in the Enable Banking Control Panel before adding that bank in Picsou)
 
 ### 1. Clone
@@ -135,7 +135,37 @@ git clone https://github.com/Cloeille/picsou-finance.git
 cd picsou-finance
 ```
 
-### 2. Run (zero-config)
+### 2. Start a personal installation
+
+For a fresh install with Bash, OpenSSL and Docker Compose v2.24 or newer, run
+
+```bash
+./docker/picsou
+```
+
+Open [Picsou on this machine](http://127.0.0.1:8080) and create your administrator.
+One container serves the UI and API, stores data in SQLite and runs BoursoBank,
+CIC, CMES, DEGIRO, Natixis and Sofidy directly. If your bank supports Enable
+Banking, you can also connect current accounts by consent without installing a browser.
+
+Only add a browser service if you need that bank's direct connector. For example,
+
+```bash
+./docker/picsou list
+./docker/picsou add bnp revolut
+./docker/picsou remove bnp
+./docker/picsou stop
+./docker/picsou up
+```
+
+The launcher remembers your selection and generates the shared key. Removing a
+service preserves its volume. Use **Forget** in Picsou first to disconnect a bank.
+See [storage, upgrades and running a local build](docs/features/docker-deployment.md#personal-installation).
+
+**Already running Picsou?** Keep your current Compose project. The launcher
+uses separate volumes and starts a fresh database. It does not migrate your data.
+
+### 2a. PostgreSQL and optional Caddy
 
 Picsou publishes pre-built, multi-arch (amd64/arm64) images to the GitHub Container Registry, so there is nothing to compile:
 
@@ -206,7 +236,7 @@ to rehearse migrations on a restored backup, migrate the live database, and veri
 before declaring the release ready. Keep Flyway enabled; a historical
 `SPRING_FLYWAY_ENABLED=false` workaround is not a migration strategy.
 
-### 2b. Single-Container SQLite Mode (optional, no PostgreSQL)
+### 2b. Manual SQLite setup
 
 Want the lightest possible self-hosted setup with a single container and a single `/data` volume? Picsou can run directly on an embedded SQLite database (`DATABASE_URL=sqlite:///data/picsou.db`) instead of PostgreSQL, with the 6 pure-HTTP bank connectors compiled natively in-process (`APP_NATIVE_SIDECARS=true`):
 
@@ -231,10 +261,10 @@ Everything persists under `/data` (`picsou.db`, `.secrets/`, and `keys/`).
 `APP_NATIVE_SIDECARS=true` only covers the 6 pure-HTTP connectors (`bourso`, `cic`, `cmes`, `degiro`, `natixis`, `sofidy`). Browser-based connectors — including **Trade Republic** (`tr`, Chromium) — are **not** covered by `APP_NATIVE_SIDECARS=true` and run as opt-in sidecar containers behind Compose profiles in `docker/compose.sqlite.yml`:
 
 - **Chromium profiles:** `amundi`, `banque-populaire`, `bourse-direct`, `caisse-epargne`, `corum`, `fortuneo`, `lbp`, `tr` (Trade Republic)
-- **Camoufox profiles:** `bnp`, `revolut`
+- **Camoufox profiles:** `bnp`, `bricks`, `premiere-brique`, `revolut`
 - **Firefox over VNC profile** (a plain Firefox the member drives): `amex`
 
-To enable one or more browser connectors on SQLite (or `all-connectors` for all 11), set `COMPOSE_PROFILES` and `APP_SIDECAR_API_KEY` in `docker/.env` before pulling and starting:
+To enable one or more browser connectors on SQLite (or `all-connectors` for every profile), set `COMPOSE_PROFILES` and `APP_SIDECAR_API_KEY` in `docker/.env` before pulling and starting:
 
 ```bash
 [ -f docker/.env ] || cp docker/.env.example docker/.env

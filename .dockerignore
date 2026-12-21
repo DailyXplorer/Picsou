@@ -12,6 +12,8 @@ frontend/.vite/
 docs/
 e2e/
 secrets/
+docker/secrets/
+docker/.env*
 docker/Dockerfile
 docker-compose*.yml
 *.md

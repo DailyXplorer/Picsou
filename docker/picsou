@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# A separate Compose project and env file keep the SQLite wizard away from
+# an existing PostgreSQL stack, even when both share this checkout.
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+state=secrets/single.env
+project=${PICSOU_SINGLE_PROJECT:-picsou-single}
+export PICSOU_HTTP_BIND=${PICSOU_HTTP_BIND:-127.0.0.1:8080}
+export PICSOU_APP_ENV_FILE=.env.single.local APP_NATIVE_SIDECARS=true
+unset COMPOSE_PROFILES APP_SIDECAR_API_KEY
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+compose() {
+    docker compose -p "$project" --env-file "$env_file" -f compose.sqlite.yml "$@"
+}
+env_file=/dev/null
+action=${1:-up}
+if (( $# )); then shift; fi
+case "$action" in
+    up|stop|list) (( $# == 0 )) || fail "Use ./docker/picsou add BANK ... to enable banks." ;;
+    add|remove) (( $# > 0 )) || fail "Choose at least one bank. See ./docker/picsou list." ;;
+    *) fail "Usage: ./picsou [up|stop|list|add BANK ...|remove BANK ...]" ;;
+esac
+
+# Only runtime services can be selected. The shared build images also
+# declare profiles, and Credit Agricole has no bank connector in the app yet.
+available=$(compose --profile '*' config --services | sed -n '/^credit-agricole-auth$/d; s/-auth$//p' | sort)
+native="bourso cic cmes degiro natixis sofidy"
+if [[ $action == list ]]; then
+    selected=
+    if [[ -f $state ]]; then selected=$(sed -n 's/^COMPOSE_PROFILES=//p' "$state"); fi
+    printf 'Built in  %s\nEnabled  %s\nOptional banks\n%s\n' "$native" "${selected:-none}" "$available"
+    exit 0
+fi
+for bank in "$@"; do
+    if [[ $bank =~ ^[a-z0-9-]+$ && " $native " == *" $bank "* ]]; then
+        [[ $action == add ]] || fail "$bank runs inside Picsou and has no separate service."
+    elif [[ ! $bank =~ ^[a-z0-9-]+$ ]] || ! grep -Fxq -- "$bank" <<< "$available"; then
+        fail "Unknown optional bank. See ./docker/picsou list."
+    fi
+done
+
+mkdir -p secrets
+# Never let two invocations choose different keys for the same project.
+mkdir secrets/single.lock 2>/dev/null || fail "Another Picsou command holds secrets/single.lock."
+trap 'rm -f secrets/single.lock/next; rmdir secrets/single.lock' EXIT
+if [[ -f $state ]]; then env_file=$state; fi
+if [[ $action == stop ]]; then
+    compose --profile '*' down
+    exit 0
+fi
+
+if [[ -f $state ]]; then
+    # The generated file is data. Never source it as shell code.
+    key=$(sed -n 's/^APP_SIDECAR_API_KEY=//p' "$state")
+    profiles=$(sed -n 's/^COMPOSE_PROFILES=//p' "$state")
+    [[ $key =~ ^[0-9a-f]{64}$ && $profiles =~ ^[a-z0-9,-]*$ ]] || fail "Invalid $state."
+else
+    [[ $action != remove ]] || fail "Start Picsou first."
+    key=$(openssl rand -hex 32)
+    profiles=
+fi
+
+if [[ $action == add ]]; then
+    for bank in "$@"; do
+        if [[ " $native " == *" $bank "* ]]; then continue; fi
+        if [[ ,$profiles, != *,"$bank",* ]]; then profiles=${profiles:+$profiles,}$bank; fi
+    done
+elif [[ $action == remove ]]; then
+    for bank in "$@"; do
+        if [[ ,$profiles, == *,"$bank",* ]]; then
+            # Compose leaves services outside the selected profiles running.
+            # Remove only this service and retain its named profile volume.
+            compose --profile "$bank" rm --stop --force "$bank-auth"
+            profiles=,$profiles,
+            profiles=${profiles/,$bank,/,}
+            profiles=${profiles#,}
+            profiles=${profiles%,}
+        fi
+    done
+fi
+
+# Persist the desired selection before pulling images so a plain up can retry.
+printf 'APP_SIDECAR_API_KEY=%s\nCOMPOSE_PROFILES=%s\n' "$key" "$profiles" > secrets/single.lock/next
+mv secrets/single.lock/next "$state"
+env_file=$state
+if [[ $action != remove ]]; then
+    compose up -d --no-build --wait
+    printf 'Picsou is ready at http://%s\n' "$PICSOU_HTTP_BIND"
+fi
