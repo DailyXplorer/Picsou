@@ -753,7 +753,7 @@ impl BnpWebviewManager {
         let confirmed = checkpoint(&decoded.cookies, &jar).and_then(|cookies| {
             encode_session(decoded.brand, cookies, decoded.landing.as_deref()).ok()
         });
-        let (accounts, unsupported) = match fetch_snapshot_with(|method, path, body| {
+        let snapshot = match fetch_snapshot_with(|method, path, body| {
             let host = host.clone();
             let jar = Arc::clone(&jar);
             async move { self.http_fetch_json(&host, &jar, method, path, body).await }
@@ -771,15 +771,7 @@ impl BnpWebviewManager {
             .filter(|c| cookie_in_scope(c, decoded.brand))
             .cloned()
             .collect();
-        let next_state = encode_session(decoded.brand, updated_cookies, Some(&host))
-            .unwrap_or_else(|_| confirmed.unwrap_or_else(|| session_state.to_owned()));
-
-        Ok(Read::Complete(AccountsResponse {
-            brand: decoded.brand.name.to_owned(),
-            accounts,
-            unsupported,
-            session_state: next_state,
-        }))
+        finish_refresh(decoded.brand, &host, snapshot, updated_cookies, confirmed)
     }
 
     async fn http_fetch_json(
@@ -853,6 +845,41 @@ impl BnpWebviewManager {
             })?;
         bnp_parsers::loads(&text).map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.0))
     }
+}
+
+fn finish_refresh(
+    brand: Brand,
+    host: &str,
+    (accounts, unsupported): (Vec<NormalizedAccount>, Vec<UnsupportedProduct>),
+    cookies: Vec<StoredCookie>,
+    confirmed: Option<String>,
+) -> Result<super::renewal::Read<AccountsResponse>, ApiError> {
+    use super::renewal::Read;
+    // A failed history or portfolio request can set cookies even when
+    // the account parser returns a row. Keep only the signed-in checkpoint.
+    if accounts.is_empty() || accounts.iter().any(|a| !a.snapshot_complete) {
+        return Read::failed(
+            ApiError::new(StatusCode::BAD_GATEWAY, "PORTFOLIO_INCOMPLETE"),
+            confirmed,
+        );
+    }
+    // An empty jar would create a one-use WebView marker. A refresh has
+    // no cached login snapshot for such a marker to retrieve.
+    let session_state = if cookies.is_empty() {
+        Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "UPSTREAM_FORMAT_CHANGED",
+        ))
+    } else {
+        encode_session(brand, cookies, Some(host))
+    }
+    .or_else(|error| confirmed.ok_or(error))?;
+    Ok(Read::Complete(AccountsResponse {
+        brand: brand.name.to_owned(),
+        accounts,
+        unsupported,
+        session_state,
+    }))
 }
 
 /// Shared snapshot orchestrator used for both in-WebView fetches and direct HTTP refreshes.
@@ -1463,6 +1490,63 @@ pub(crate) fn random_hex(num_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_preserves_verified_cookies_across_incomplete_reads_and_empty_exports() {
+        let mut account = NormalizedAccount {
+            external_id: "loan".into(),
+            kind: "LOAN".into(),
+            name: "Loan".into(),
+            balance: "-10".into(),
+            currency: "EUR".into(),
+            cash_balance: None,
+            iban: None,
+            transactions: vec![],
+            positions: vec![],
+            snapshot_complete: false,
+        };
+        for brand in [BNP_BRAND, HELLOBANK_BRAND] {
+            let refresh = |account: &NormalizedAccount, cookies, verified| {
+                finish_refresh(
+                    brand,
+                    brand.site,
+                    (vec![account.clone()], vec![]),
+                    cookies,
+                    verified,
+                )
+                .map(|body| serde_json::to_value(body).unwrap())
+            };
+            account.snapshot_complete = false;
+            let error_page = serde_json::from_value(json!([{
+                "name":"sid", "value":"error", "domain":brand.site
+            }]))
+            .unwrap();
+            let partial = refresh(&account, error_page, Some("verified".into())).unwrap();
+            assert_eq!(
+                partial,
+                json!({"collectionError":"PORTFOLIO_INCOMPLETE","sessionState":"verified"})
+            );
+            assert_eq!(
+                refresh(&account, vec![], None).unwrap_err().detail,
+                "PORTFOLIO_INCOMPLETE"
+            );
+            account.snapshot_complete = true;
+            let complete = refresh(&account, vec![], Some("verified".into())).unwrap();
+            assert_eq!(complete["sessionState"], "verified");
+            assert_eq!(complete["accounts"][0]["balance"], "-10");
+            assert_eq!(
+                refresh(&account, vec![], None).unwrap_err().detail,
+                "UPSTREAM_FORMAT_CHANGED"
+            );
+            let latest = serde_json::from_value(json!([{
+                "name":"sid", "value":"latest", "domain":brand.site
+            }]))
+            .unwrap();
+            let complete = refresh(&account, latest, Some("verified".into())).unwrap();
+            let state = decode_session_state(complete["sessionState"].as_str().unwrap()).unwrap();
+            assert_eq!(state.cookies[0].value, "latest");
+        }
+    }
 
     #[test]
     fn a_snapshot_arriving_after_the_attempt_failed_does_not_revive_it() {

@@ -176,7 +176,10 @@ no external database process, and no bundled PostgreSQL server.
   the session check, and Amex after the balance is parsed. The bridge keeps
   the original cookie scope. A subsequent collection failure can return
   `sessionState` and `collectionError` without any accounts. The backend
-  encrypts the renewal independently from the failed import.
+  encrypts the renewal independently from the failed import. For BNP and
+  Hello bank!, this includes partial snapshots. A complete read with an
+  unusable final cookie export can reuse the verified cookies. Only the
+  initial WebView login may create a single-use marker without cookies.
   Revolut keeps its cookies in memory. A successful refresh updates the
   current session before harvesting accounts. A failed refresh stops the
   read. A temporary outage leaves the session available for another sync.

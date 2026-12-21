@@ -1086,20 +1086,24 @@ class BrowserBankClient:
             require_clean(state, "snapshot_load")
             try:
                 snapshot = await self._read_snapshot(state, brand, "fresh_browser", landing, cookies)
+                # Optional reads can fail without raising. Rust rejects such
+                # snapshots, so never export cookies from the failed page.
+                if not snapshot[0] or any(not row["snapshotComplete"] for row in snapshot[0]):
+                    raise fail(502, "PORTFOLIO_INCOMPLETE", stage="snapshot_parse")
             except HTTPException as exc:
                 require_clean(state, "snapshot")
                 return renewal_or_raise(state.get("verified_renewal"), exc).model_dump()
             require_clean(state, "snapshot")
             try:
                 latest = await state["context"].cookies()
+                session = encode_session(brand, latest, landing_host(page.url, brand) or landing)
             except Exception:
-                # The browser can close after all accounts were read. Only a
-                # verified replacement can stand in for the final cookie export.
+                # The browser may close or return an unusable jar after the
+                # snapshot. Only the signed-in checkpoint can replace it.
                 if "verified_renewal" not in state:
                     raise
                 session = state["verified_renewal"]
-            else:
-                session = encode_session(brand, latest, landing_host(page.url, brand) or landing)
+            require_clean(state, "snapshot")
             return {
                 "brand": brand.name,
                 "accounts": snapshot[0],

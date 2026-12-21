@@ -1241,6 +1241,52 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(len(result["accounts"]), 1)
         self.assertEqual(bank.decode_session(result["sessionState"]), (BNP, renewed))
 
+    def test_unusable_final_export_preserves_a_verified_renewal_for_both_brands(self):
+        for brand in bank.BRANDS.values():
+            jar = [dict(JAR[0], domain=brand.site)]
+            renewed = [dict(jar[0], value="renewed")]
+            for final in ([], [dict(jar[0], domain="foreign.invalid")],
+                          [dict(jar[0], value="x" * bank.MAX_SESSION_STATE)]):
+                with self.subTest(brand=brand.name, count=len(final)):
+                    state = state_for(FakePage(f"https://{brand.site}/secure"), brand)
+                    state["page"].goto = AsyncMock()
+                    state["context"].cookies.side_effect = [renewed, final]
+
+                    async def fetch(_page, key, body=None):
+                        return self.ANSWERS[key]
+
+                    with patch.object(bank, "launch", AsyncMock(return_value=state)), \
+                            patch.object(bank, "fetch_json", fetch):
+                        result = run(self.client.accounts(bank.encode_session(brand, jar)))
+                    self.assertEqual(len(result["accounts"]), 1)
+                    self.assertEqual(bank.decode_session(result["sessionState"]), (brand, renewed))
+
+    def test_no_verified_replacement_keeps_the_final_export_error(self):
+        state = state_for(FakePage(SECURE))
+        state["page"].goto = AsyncMock()
+        state["context"].cookies.side_effect = [JAR, []]
+
+        async def fetch(_page, key, body=None):
+            return self.ANSWERS[key]
+
+        with patch.object(bank, "launch", AsyncMock(return_value=state)), \
+                patch.object(bank, "fetch_json", fetch), self.assertRaises(HTTPException) as caught:
+            run(self.client.accounts(bank.encode_session(BNP, JAR)))
+        self.assertEqual(caught.exception.detail, "UPSTREAM_FORMAT_CHANGED")
+
+    def test_partial_snapshot_cannot_replace_the_checkpoint_with_error_page_cookies(self):
+        state = state_for(FakePage(SECURE))
+        state["page"].goto = AsyncMock()
+        renewed = [dict(JAR[0], value="renewed")]
+        state["context"].cookies.side_effect = [renewed, [dict(JAR[0], value="error-page")]]
+        with patch.object(bank, "launch", AsyncMock(return_value=state)), \
+                patch.object(bank, "fetch_json", AsyncMock(return_value=SIGNED_IN)), \
+                patch.object(self.client, "_snapshot", AsyncMock(return_value=([{"snapshotComplete": False}], []))):
+            result = run(self.client.accounts(bank.encode_session(BNP, JAR)))
+        self.assertEqual(set(result), {"sessionState", "collectionError"})
+        self.assertEqual(result["collectionError"], "PORTFOLIO_INCOMPLETE")
+        self.assertEqual(bank.decode_session(result["sessionState"]), (BNP, renewed))
+
     def test_a_dead_session_during_the_snapshot_is_not_an_incomplete_account(self):
         async def fetch(_page, key, body=None):
             if key == bank.INFOS_CLIENT:
