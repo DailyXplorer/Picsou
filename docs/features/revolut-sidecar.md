@@ -1,6 +1,6 @@
 # Feature: Revolut Sidecar Connector
 
-> Last updated: 2026-12-14
+> Last updated: 2026-12-21
 > Status: ⚠️ Code shipped + unit-tested; live end-to-end coverage still depends on a real Revolut
 > approval session.
 
@@ -53,7 +53,7 @@ Camoufox profile) **plus** header `x-device-id` (= the JS-readable `revo_device_
 refreshed with `PUT /api/retail/token`. All API calls run in-page (`page.evaluate(fetch...)`), below
 the app's own JS, which can't be hooked.
 
-Java maps pockets → `CHECKING` sub-accounts (parent = wallet), money-boxes → `SAVINGS`, dedups
+The Rust backend maps pockets → `CHECKING` sub-accounts (parent = wallet), money-boxes → `SAVINGS`, dedups
 against Enable Banking by IBAN, currency, and member, and ingests transactions (feeds Budget). **Pocket nesting:** the sidecar
 emits one synthetic **wallet parent** account per wallet (`externalId = wallet_id`, IBAN, `balance = sum
 of its same-currency children`); pockets/vaults carry `parentExternalId = wallet_id` and become children.
@@ -265,8 +265,18 @@ POST /api/revolut/sync/confirm {selectedExternalIds, remember, voluntary}
      additive — deselect never deletes; voluntary=true lifts trash tombstones, false leaves them)
    → upsert RevolutSession (lastSyncedAt; encrypted creds iff remember)
 ```
-Unattended: `SchedulerService.dailyBankSync → resyncIfSessionActive` → synchronous `sync(..., allowLogin=false)`
-(imports everything; only if creds remembered; reuses live session or no-ops with `SESSION_EXPIRED`).
+Scheduled imports use `resync_reporting` after a confirmed import. Server installs
+require the remember opt-in. Desktop can reuse the WebView session without a
+password while the app holds it. Both send `allowLogin=false` and empty credential
+fields. A refusal requires another interactive login. The import checks the original
+session id, member, update time and preference inside the write transaction.
+A disconnect during a browser read discards the result. The job updates the
+sync time without decrypting or replacing any stored credentials.
+
+Quick sync and Add account keep the remember choice from the start of the operation. A discovery
+that finishes in the first response still proceeds to confirmation. On the Revolut
+page, members can also [search for consent-based access](bank-sync.md#the-european-banks-page)
+to current accounts. That route does not provide the direct connector's pockets.
 
 ## Technical choices
 

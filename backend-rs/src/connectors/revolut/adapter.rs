@@ -13,7 +13,7 @@ use regex::Regex;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::progress::PhaseUpdate;
+use super::progress::{Credentials, PhaseUpdate};
 use crate::AppState;
 use crate::connectors::sidecar::{CallError, JobError, SidecarHttp, SyncError};
 use crate::error::AppError;
@@ -104,14 +104,12 @@ fn unexpected(message: impl Into<String>) -> JobError {
     JobError::App(AppError::Internal(message.into()))
 }
 
-/// Harvests the member's wallets, pockets and vaults. With `allow_login` false the sidecar may
-/// reuse a live profile but must not start a login waiting for mobile approval.
+/// A profile-only read never carries a phone number or passcode. The Python sidecar
+/// still requires the two fields even when it must stop at an expired session.
 pub async fn sync(
     state: &AppState,
-    phone_number: &str,
-    passcode: &str,
     member_id: i64,
-    allow_login: bool,
+    login: Option<&Credentials>,
 ) -> Result<Vec<RevolutAccountData>, JobError> {
     tracing::info!("Requesting Revolut sync via revolut-auth sidecar for member {member_id}");
     let http = SidecarHttp::new(state, SERVICE, "Revolut");
@@ -121,10 +119,10 @@ pub async fn sync(
         member_id,
     )));
     let body = json!({
-        "phoneNumber": phone_number,
-        "passcode": passcode,
+        "phoneNumber": login.map_or("", |c| c.phone.as_str()),
+        "passcode": login.map_or("", |c| c.passcode.as_str()),
         "memberId": member_id.to_string(),
-        "allowLogin": allow_login,
+        "allowLogin": login.is_some(),
     });
     let response = match http
         .send(Method::POST, "/sync", Some(&body), SYNC_TIMEOUT)

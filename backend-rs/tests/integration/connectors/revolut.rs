@@ -222,7 +222,7 @@ async fn remember_stores_credentials_blank_sync_reuses_them_and_remember_false_c
     )
     .await;
     let app = app_with_sidecar(URL, &sidecar).await;
-    let (client, _) = admin(&app).await;
+    let (client, member_id) = admin(&app).await;
 
     // Blank credentials with none stored fails cleanly in progress.
     let failed = discover(&app, &client, json!({ "phoneNumber": "", "passcode": "" })).await;
@@ -273,6 +273,12 @@ async fn remember_stores_credentials_blank_sync_reuses_them_and_remember_false_c
     assert_eq!(cleared["connected"], true);
     assert_eq!(cleared["remembered"], false);
     assert!(cleared["lastSyncedAt"].is_string());
+    assert_eq!(
+        revolut::resync_reporting(&app.state, member_id)
+            .await
+            .status,
+        SyncStatus::SkippedNotConnected
+    );
 }
 
 #[tokio::test]
@@ -542,7 +548,7 @@ async fn resync_reporting_sends_allow_login_false_and_skips_without_remembered_c
     Mock::given(method("POST"))
         .and(path("/sync"))
         .and(header("X-Picsou-Sidecar-Key", "test-key"))
-        .and(body_partial_json(json!({ "allowLogin": false })))
+        .and(body_partial_json(json!({ "allowLogin": false, "phoneNumber": "", "passcode": "" })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "accounts": [
                 { "externalId": "w-sched", "name": "Revolut EUR", "type": "CHECKING", "balance": n("20"), "currency": "EUR", "transactions": [] }
@@ -576,6 +582,32 @@ async fn resync_reporting_sends_allow_login_false_and_skips_without_remembered_c
         .await;
     let auth_err = revolut::resync_reporting(&app.state, member_id).await;
     assert_eq!(auth_err.status, SyncStatus::Failed);
+
+    // Forget while an unattended read is pending must discard the whole snapshot.
+    sidecar.reset().await;
+    let in_flight = std::sync::Arc::new(tokio::sync::Notify::new());
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .respond_with(super::support::DelayedNotify {
+            in_flight: in_flight.clone(),
+            delay: std::time::Duration::from_millis(300),
+            body: json!({"accounts": [{
+                "externalId": "late-wallet", "name": "Late", "type": "CHECKING",
+                "balance": n("70"), "currency": "EUR", "transactions": []
+            }]}),
+        })
+        .mount(&sidecar)
+        .await;
+    let (read, forgotten) = tokio::join!(revolut::resync_reporting(&app.state, member_id), async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), in_flight.notified())
+            .await
+            .expect("scheduled read reached sidecar");
+        client.delete("/api/revolut/session").send().await
+    });
+    assert_eq!(forgotten.status, 204);
+    assert_ne!(read.status, SyncStatus::Synced);
+    assert_eq!(count(&app, "SELECT count(*) FROM revolut_session").await, 0);
+    assert_eq!(count(&app, "SELECT count(*) FROM account").await, 1);
 }
 
 #[tokio::test]
@@ -638,7 +670,7 @@ async fn webview_endpoints_are_desktop_only_and_drive_full_sync_on_desktop() {
         .env("PICSOU_DESKTOP", "true")
         .spawn()
         .await;
-    let (client, _) = admin(&desktop_app).await;
+    let (client, member_id) = admin(&desktop_app).await;
     let (other, _) = member(&desktop_app, "other-revolut").await;
     assert_eq!(
         client.get("/api/revolut/status").send().await.json()["webviewLoginSupported"],
@@ -729,6 +761,14 @@ async fn webview_endpoints_are_desktop_only_and_drive_full_sync_on_desktop() {
     assert_eq!(progress["discovered"].as_array().unwrap().len(), 1);
     assert_eq!(progress["discovered"][0]["externalId"], "wallet-wv");
 
+    // A login marker alone is not consent to import an unconfirmed discovery.
+    assert_eq!(
+        revolut::resync_reporting(&desktop_app.state, member_id)
+            .await
+            .status,
+        SyncStatus::SkippedNotConnected
+    );
+
     // Confirming persists the discovered account.
     let confirm = client
         .post("/api/revolut/sync/confirm")
@@ -741,6 +781,30 @@ async fn webview_endpoints_are_desktop_only_and_drive_full_sync_on_desktop() {
         .await;
     assert_eq!(confirm.status, 204, "{}", confirm.text());
     assert_eq!(count(&desktop_app, "SELECT count(*) FROM account").await, 1);
+
+    // A confirmed Desktop connection never has a password to remember.
+    sidecar.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .and(body_partial_json(json!({
+            "allowLogin": false, "memberId": member_id.to_string(),
+            "phoneNumber": "", "passcode": ""
+        })))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&sidecar)
+        .await;
+    assert_eq!(
+        revolut::resync_reporting(&desktop_app.state, member_id)
+            .await
+            .status,
+        SyncStatus::NeedsReauth
+    );
+    assert_eq!(
+        client.get("/api/revolut/status").send().await.json()["remembered"],
+        false
+    );
+    sidecar.verify().await;
 
     // Cancel flow removes pending login and calls bridge cancel.
     sidecar.reset().await;

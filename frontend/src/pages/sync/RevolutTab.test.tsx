@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
+import { MemoryRouter } from 'react-router'
 
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === 'undefined') {
@@ -25,10 +26,11 @@ vi.mock('@/lib/api-client', () => ({
 }))
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en', resolvedLanguage: 'en' } }),
 }))
 
 const { RevolutTab } = await import('./RevolutTab')
+const { RevolutWizard } = await import('@/components/shared/AddAccountWizards')
 
 const DISCONNECTED = {
   connected: false,
@@ -36,14 +38,14 @@ const DISCONNECTED = {
   lastSyncedAt: null,
 }
 
-function renderTab() {
+function renderTab(view: ReactNode = <RevolutTab />) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   function Wrapper({ children }: { children: ReactNode }) {
     return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   }
-  return render(<RevolutTab />, { wrapper: Wrapper })
+  return render(view, { wrapper: Wrapper })
 }
 
 describe('RevolutTab', () => {
@@ -64,6 +66,26 @@ describe('RevolutTab', () => {
     fireEvent.change(passcode, { target: { value: '00x12' } })
     expect(passcode).toHaveValue('0012')
     expect(screen.queryByText('sync.revolut.webview.connect')).toBeNull()
+  })
+
+  it.each([false, true])('keeps the saved choice on immediate quick sync (add account = %s)', async (addAccount) => {
+    const done = { running: false, done: true, discovered: [{
+      externalId: 'w-1', name: 'Wallet', balance: 10, currency: 'EUR', transactionCount: 0, alreadyImported: false,
+    }] }
+    apiGet.mockImplementation(async (url: string) => ({
+      data: url === '/revolut/status' ? { ...DISCONNECTED, connected: true, remembered: true } : done,
+    }))
+    apiPost.mockImplementation(async (url: string) => ({ data: url === '/revolut/sync' ? done : undefined }))
+    renderTab(addAccount ? <MemoryRouter><RevolutWizard onDone={vi.fn()} onBack={vi.fn()} /></MemoryRouter> : <RevolutTab />)
+    fireEvent.click(await screen.findByRole('button', { name: 'sync.revolut.sync' }))
+    if (addAccount) {
+      fireEvent.click(await screen.findByText('sync.revolut.selection.selectAll'))
+      fireEvent.click(screen.getByRole('button', { name: 'sync.revolut.selection.confirm' }))
+    }
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync/confirm', {
+      selectedExternalIds: ['w-1'], remember: true, voluntary: addAccount,
+    }))
+    expect(apiPost).toHaveBeenCalledTimes(2)
   })
 
   it('uses the 1-click native WebView flow on Desktop and cancels cleanly', async () => {

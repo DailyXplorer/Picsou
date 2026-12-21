@@ -212,6 +212,7 @@ struct SessionRow {
     id: i64,
     credentials_enc: Option<String>,
     remember_credentials: bool,
+    updated_at: DateTime<Utc>,
     last_synced_at: Option<DateTime<Utc>>,
 }
 
@@ -220,7 +221,7 @@ async fn find_session<'e>(
     member_id: i64,
 ) -> sqlx::Result<Option<SessionRow>> {
     crate::db::query_as(
-        "SELECT id, credentials_enc, remember_credentials, last_synced_at FROM revolut_session \
+        "SELECT id, credentials_enc, remember_credentials, updated_at, last_synced_at FROM revolut_session \
          WHERE member_id = $1 ORDER BY id LIMIT 1",
     )
     .bind(member_id)
@@ -330,14 +331,8 @@ pub async fn discover(
             passcode.as_deref(),
         )
         .await?;
-        let harvested = adapter::sync(
-            state,
-            &credentials.phone,
-            &credentials.passcode,
-            member_id,
-            true,
-        )
-        .await?;
+        let login = (!webview_supported(state)).then_some(&credentials);
+        let harvested = adapter::sync(state, member_id, login).await?;
         let preview = build_preview(state, &harvested, member_id).await?;
         Ok::<_, JobError>((harvested, preview, credentials))
     })
@@ -847,7 +842,7 @@ fn verified_transfer_legs(accounts: &[RevolutAccountData]) -> HashSet<TransferKe
 pub async fn discover_webview(state: &AppState, member_id: i64) {
     let progress = &state.connectors.seams.revolut_progress;
     let outcome = JobError::caught(async {
-        let harvested = adapter::sync(state, "", "", member_id, false).await?;
+        let harvested = adapter::sync(state, member_id, None).await?;
         let preview = build_preview(state, &harvested, member_id).await?;
         Ok::<_, JobError>((
             harvested,
@@ -1177,12 +1172,22 @@ pub async fn disconnect(state: &AppState, member_id: i64) -> AppResult<()> {
     Ok(())
 }
 
-/// The daily scheduler's entry (track T8): a no-op unless credentials are remembered; then an
-/// unattended sync that may reuse a live browser profile but never starts a login waiting for a
-/// mobile approval, imports every harvested account and lifts no tombstone. Never retries.
+/// Reuse a confirmed Desktop session or an opted-in server profile. The WebView
+/// creates its marker before the member has confirmed their first import.
 pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncResult {
-    let remembered = match find_session(&state.db, member_id).await {
-        Ok(session) => session.is_some_and(|s| s.remember_credentials),
+    let session = match find_session(&state.db, member_id).await {
+        Ok(Some(row))
+            if row.last_synced_at.is_some()
+                && (row.remember_credentials || webview_supported(state)) =>
+        {
+            row
+        }
+        Ok(_) => {
+            return result(
+                SyncStatus::SkippedNotConnected,
+                "No confirmed automatic sync",
+            );
+        }
         Err(e) => {
             tracing::error!(
                 "Revolut scheduled sync failed unexpectedly for member {member_id}: {e}"
@@ -1190,10 +1195,7 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
             return result(SyncStatus::Failed, "Unexpected sync error");
         }
     };
-    if !remembered {
-        return result(SyncStatus::SkippedNotConnected, "No remembered credentials");
-    }
-    match unattended_sync(state, member_id).await {
+    match unattended_sync(state, member_id, &session).await {
         Ok(()) => result(SyncStatus::Synced, ""),
         Err(JobError::Sync(error)) => {
             tracing::warn!(
@@ -1211,17 +1213,12 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
     }
 }
 
-async fn unattended_sync(state: &AppState, member_id: i64) -> Result<(), JobError> {
-    let credentials = resolve_credentials(state, member_id, None, None).await?;
-    let harvested = match adapter::sync(
-        state,
-        &credentials.phone,
-        &credentials.passcode,
-        member_id,
-        false,
-    )
-    .await
-    {
+async fn unattended_sync(
+    state: &AppState,
+    member_id: i64,
+    session: &SessionRow,
+) -> Result<(), JobError> {
+    let harvested = match adapter::sync(state, member_id, None).await {
         Ok(harvested) => harvested,
         Err(JobError::Sync(mut error)) => {
             error.message = friendly(&error.message).to_owned();
@@ -1232,6 +1229,25 @@ async fn unattended_sync(state: &AppState, member_id: i64) -> Result<(), JobErro
     let categorization = load_categorization(state, member_id).await?;
     prefetch_rates(state, member_id, harvested.iter()).await?;
     let mut tx = state.db.begin().await?;
+    // A disconnect or a newer login while the browser was busy invalidates this
+    // snapshot. Claim the existing row before writing accounts, never upsert it.
+    let updated = crate::db::query(
+        "UPDATE revolut_session SET last_synced_at = $1, updated_at = $1 \
+         WHERE id = $2 AND member_id = $3 AND updated_at = $4 AND remember_credentials = $5",
+    )
+    .bind(state.clock.now())
+    .bind(session.id)
+    .bind(member_id)
+    .bind(session.updated_at)
+    .bind(session.remember_credentials)
+    .execute(&mut tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(JobError::Sync(SyncError::with_code(
+            "SESSION_EXPIRED",
+            "SESSION_EXPIRED",
+        )));
+    }
     let all: Vec<&RevolutAccountData> = harvested.iter().collect();
     persist_selected(
         state,
@@ -1242,8 +1258,6 @@ async fn unattended_sync(state: &AppState, member_id: i64) -> Result<(), JobErro
         &categorization,
     )
     .await?;
-    apply_post_sync_session_state(state, &mut tx.as_handle(), member_id, Some(&credentials))
-        .await?;
     tx.commit().await?;
     crate::ledger::transfers::after_import(
         &state.db,

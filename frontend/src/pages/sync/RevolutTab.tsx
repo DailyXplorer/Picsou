@@ -47,10 +47,10 @@ export function RevolutTab() {
   const { errorMsg, errorCode, setErrorMsg, isSyncing, progress, startPending, startDiscovery, attachDiscovery } =
     useRevolutDiscovery({
       onStart: () => setJustSynced(false),
-      onFinished: (data) => {
-        if (data && data.discovered.length > 0) {
+      onFinished: (data, remember) => {
+        if (data.discovered.length > 0) {
           confirmSync.mutate(
-            { selectedExternalIds: data.discovered.map((d) => d.externalId), remember: credentials.remember, voluntary: false },
+            { selectedExternalIds: data.discovered.map((d) => d.externalId), remember, voluntary: false },
             {
               onSuccess: () => {
                 setCredentials((c) => ({ ...c, phoneNumber: '', passcode: '' }))
@@ -71,7 +71,7 @@ export function RevolutTab() {
         setErrorMsg(null)
         setJustSynced(false)
       },
-      onSyncing: () => attachDiscovery(),
+      onSyncing: attachDiscovery,
       onError: (msg, code) => setErrorMsg(msg, code),
     })
 
@@ -80,12 +80,12 @@ export function RevolutTab() {
   const busy = isSyncing || startPending || confirmSync.isPending || webviewStarting || webviewInProgress
 
   function handleQuickSync() {
-    startDiscovery({})
+    startDiscovery({ remember: status?.remembered === true && !webviewSupported })
   }
 
   function handleFormSync(e: React.FormEvent) {
     e.preventDefault()
-    startDiscovery({ phoneNumber: credentials.phoneNumber, passcode: credentials.passcode })
+    startDiscovery(credentials)
   }
 
   function handleForget() {

@@ -16,7 +16,7 @@ interface RevolutDiscoveryOptions {
   /** Runs when a new discovery is requested, before the job starts. */
   onStart: () => void
   /** Runs when a discovery finishes without error; `data` is the final progress snapshot. */
-  onFinished: (data: SyncProgress | undefined) => void
+  onFinished: (data: SyncProgress, remember: boolean) => void
 }
 
 /**
@@ -34,33 +34,31 @@ export function useRevolutDiscovery({ onStart, onFinished }: RevolutDiscoveryOpt
   const startSync = useStartRevolutSync()
   const progress = useSyncProgress('revolut', isSyncing)
 
-  // Detect the running → done transition (mirrors CategorizeTab's AI-job pattern) to stop
-  // polling and surface a discovery error.
-  const prevRunningRef = useRef<boolean | undefined>(undefined)
+  // The POST writes its own progress into the cache before enabling polling. A reused
+  // session can already be finished in that response. Ignore results from other views.
+  // Keep the choice made at launch across status refetches and the account picker.
+  const pending = useRef<{ remember: boolean } | null>(null)
   useEffect(() => {
-    const running = progress.data?.running
-    if (prevRunningRef.current === true && running === false) {
-      setIsSyncing(false)
-      if (progress.data?.error) {
-        // Reacting to the running → done transition detected above, not deriving render state.
-        setErrorMsg(revolutErrorLabel(t, progress.data), progress.data.errorCode ?? null)
-      } else {
-        onFinished(progress.data)
-      }
+    const data = progress.data
+    if (!isSyncing || !pending.current || data?.running !== false) return
+    const { remember } = pending.current
+    pending.current = null
+    setIsSyncing(false)
+    if (data.error) {
+      setErrorMsg(revolutErrorLabel(t, data), data.errorCode ?? null)
+    } else {
+      onFinished(data, remember)
     }
-    if (running !== undefined) {
-      prevRunningRef.current = running
-    }
-    // progress.data/onFinished/t are read through the running dep on purpose
-    // (see CategorizeTab) — callers hand in a fresh closure every render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the running dep is the trigger; the rest is read on purpose
-  }, [progress.data?.running, isSyncing])
+  }, [progress.data, isSyncing, onFinished, setErrorMsg, t])
 
-  function startDiscovery(body: { phoneNumber?: string; passcode?: string }) {
+  function startDiscovery({ remember, ...body }: { remember: boolean; phoneNumber?: string; passcode?: string }) {
     setErrorMsg(null)
     onStart()
     startSync.mutate(body, {
-      onSuccess: () => setIsSyncing(true),
+      onSuccess: () => {
+        pending.current = { remember }
+        setIsSyncing(true)
+      },
       onError: (err: unknown) => setErrorMsg(formatApiError(err, t), extractTypedErrorCode(err)),
     })
   }
@@ -70,7 +68,7 @@ export function useRevolutDiscovery({ onStart, onFinished }: RevolutDiscoveryOpt
     setErrorMsg(null)
     onStart()
     queryClient.removeQueries({ queryKey: ['sync', 'revolut', 'progress'] })
-    prevRunningRef.current = true
+    pending.current = { remember: false }
     setIsSyncing(true)
   }
 
