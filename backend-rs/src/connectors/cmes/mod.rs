@@ -27,8 +27,8 @@ use super::sidecar::session;
 use super::sidecar::template::error;
 use super::sidecar::web::{SidecarInitiate, SidecarSessionState, consume};
 use super::sidecar::{
-    AuthInitResponse, JobError, JobResult, SessionStatusResponse, SidecarClient, SidecarSession,
-    SidecarSyncStatus, SyncError, SyncJob, SyncStrategy, SyncTemplate,
+    AuthInitResponse, JobError, JobResult, Renewal, SessionStatusResponse, SidecarClient,
+    SidecarSession, SyncError, SyncJob, SyncStrategy, SyncTemplate,
 };
 use crate::AppState;
 use crate::auth::Auth;
@@ -375,56 +375,12 @@ async fn fetch_plans(
         .await
 }
 
-fn expired(message: &str) -> SyncError {
-    error(SidecarErrorCode::SessionExpired, message)
-}
-
-/// The stored login replayed unattended, the renewed session written over the running one.
-async fn reauthenticate_and_fetch(
-    state: &AppState,
-    job: &SyncJob,
-) -> JobResult<Vec<Option<PlanData>>> {
-    let current = {
-        let mut tx = state.db.begin().await?;
-        let found = session::find_by_id_for_update(&mut tx, job.session_id, job.member_id).await?;
-        tx.commit().await?;
-        found
-    };
-    let Some(credentials) = current
-        .filter(|s| s.active && s.sync_status == SidecarSyncStatus::Running)
-        .and_then(|s| s.encrypted_credentials)
-    else {
-        return Err(expired("CMES session expired").into());
-    };
-    let (login, password) = state
-        .crypto
-        .decrypt(&credentials)
-        .ok()
-        .and_then(|plain| parse_credentials(&plain))
-        .ok_or_else(|| expired("CMES session expired"))?;
-    let result = post_initiate(
-        state,
-        &login_body(&login, &password, Some(&job.plain_state), true),
-    )
-    .await?;
-    if result.mfa_required {
-        tracing::info!(
-            "CMES asks for a new second factor (member={}; type={})",
-            job.member_id,
-            result.mfa_type.as_deref().unwrap_or("null")
-        );
-        return Err(expired("CMES requires a new second factor").into());
-    }
-    let new_state = result
-        .session_state
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| error(SidecarErrorCode::InvalidData, "CMES returned no session"))?;
-    template().save_renewal(state, job, &new_state).await?;
-    tracing::info!(
-        "CMES re-logged in with stored credentials (member={})",
-        job.member_id
-    );
-    Ok(fetch_plans(state, &new_state).await?)
+async fn renew(state: &AppState, job: &SyncJob) -> JobResult<Renewal> {
+    let (login, password) = template()
+        .stored_login(state, job, parse_credentials)
+        .await?;
+    let body = login_body(&login, &password, Some(&job.plain_state), true);
+    Renewal::from_login(post_initiate(state, &body).await?)
 }
 
 fn parse_credentials(plain: &str) -> Option<(String, String)> {
@@ -446,18 +402,14 @@ impl SyncStrategy for Strategy {
     type Prepared = Vec<PreparedPlan>;
 
     async fn fetch(&self, state: &AppState, job: &SyncJob) -> JobResult<Vec<PreparedPlan>> {
-        let fetched = match job
-            .read_snapshot(state, || fetch_plans(state, &job.plain_state))
-            .await
-        {
-            Ok(fetched) => fetched,
-            Err(JobError::Sync(e))
-                if template().code_of(&e) == SidecarErrorCode::SessionExpired =>
-            {
-                reauthenticate_and_fetch(state, job).await?
-            }
-            Err(e) => return Err(e),
-        };
+        let fetched = template()
+            .read_with_renewal(
+                state,
+                job,
+                |state, _, session| Box::pin(fetch_plans(state, session)),
+                renew(state, job),
+            )
+            .await?;
         Ok(RULES.prepare(fetched)?)
     }
 
@@ -540,18 +492,6 @@ impl SyncStrategy for Strategy {
 
     fn describe(&self, prepared: &Vec<PreparedPlan>) -> String {
         format!("plans={}", prepared.len())
-    }
-
-    async fn on_failure(
-        &self,
-        _conn: &mut DbHandle<'_>,
-        session: &mut SidecarSession,
-        code: SidecarErrorCode,
-    ) -> JobResult<()> {
-        if code == SidecarErrorCode::InvalidCredentials {
-            session.encrypted_credentials = None;
-        }
-        Ok(())
     }
 }
 

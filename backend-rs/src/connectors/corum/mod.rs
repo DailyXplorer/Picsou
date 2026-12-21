@@ -35,7 +35,7 @@ use super::sidecar::session;
 use super::sidecar::template::error;
 use super::sidecar::web::consume;
 use super::sidecar::{
-    JobError, JobResult, SidecarSession, SidecarSyncStatus, SyncError, SyncJob, SyncStrategy,
+    JobResult, Renewal, SidecarSession, SidecarSyncStatus, SyncError, SyncJob, SyncStrategy,
     SyncTemplate,
 };
 use crate::AppState;
@@ -289,43 +289,11 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
     template().resync_reporting(state, member_id).await
 }
 
-fn expired(message: &str) -> SyncError {
-    error(SidecarErrorCode::SessionExpired, message)
-}
-
-/// The stored session expired: with stored credentials the sync logs in again, once, replaces
-/// the session and reads with the new one; without them the run ends as SESSION_EXPIRED.
-/// Credentials that no longer decrypt or parse are cleared, since no run could use them. A
-/// member's re-logins draw on their own budget; once spent the run ends as UPSTREAM_UNAVAILABLE,
-/// which keeps the session and the credentials for a later run.
-async fn reauthenticate_and_fetch(state: &AppState, job: &SyncJob) -> JobResult<Portfolio> {
-    let current = {
-        let mut tx = state.db.begin().await?;
-        let found = session::find_by_id_for_update(&mut tx, job.session_id, job.member_id).await?;
-        tx.commit().await?;
-        found
-    };
-    let Some(encrypted) = current
-        .filter(|s| s.active && s.sync_status == SidecarSyncStatus::Running)
-        .and_then(|s| s.encrypted_credentials)
-    else {
-        return Err(expired("CORUM session expired").into());
-    };
-    let decrypted = state.crypto.decrypt(&encrypted);
-    let Some((login, password)) = decrypted.as_deref().ok().and_then(parse_credentials) else {
-        // Only the type: neither the stored value nor what it decrypted to belongs in a log.
-        let kind = if decrypted.is_err() {
-            "CryptoException"
-        } else {
-            "IllegalArgumentException"
-        };
-        tracing::warn!(
-            "CORUM stored credentials are unreadable and were cleared (member={}; type={kind})",
-            job.member_id
-        );
-        clear_stored_credentials(state, job).await?;
-        return Err(expired("CORUM session expired").into());
-    };
+async fn renew(state: &AppState, job: &SyncJob) -> JobResult<Renewal> {
+    let (login, password) = template()
+        .stored_login(state, job, parse_credentials)
+        .await?;
+    // The member's re-login budget is independent of manual sync requests.
     if !state
         .limits
         .try_consume(&policies::CORUM_RELOGIN, &job.member_id.to_string())
@@ -337,31 +305,7 @@ async fn reauthenticate_and_fetch(state: &AppState, job: &SyncJob) -> JobResult<
         )
         .into());
     }
-    let new_state = adapter::authenticate(state, &login, &password)
-        .await?
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| error(SidecarErrorCode::InvalidData, "CORUM returned no session"))?;
-    template().save_renewal(state, job, &new_state).await?;
-    tracing::info!(
-        "CORUM re-logged in with stored credentials (member={})",
-        job.member_id
-    );
-    Ok(adapter::fetch_portfolio(state, &new_state).await?)
-}
-
-/// Clears the job's stored credentials, under the member lock, if its session is still in flight.
-async fn clear_stored_credentials(state: &AppState, job: &SyncJob) -> JobResult<()> {
-    let mut tx = state.db.begin().await?;
-    members::lock_or_throw(&mut tx, job.member_id).await?;
-    if let Some(mut current) =
-        session::find_by_id_for_update(&mut tx, job.session_id, job.member_id).await?
-        && current.is_sync_in_flight()
-    {
-        current.encrypted_credentials = None;
-        session::save(&mut tx, &current, state.clock.now()).await?;
-    }
-    tx.commit().await?;
-    Ok(())
+    Renewal::from_state(adapter::authenticate(state, &login, &password).await?)
 }
 
 /// Refuses a portfolio that cannot be written as it is, before anything is: the real-estate part
@@ -515,19 +459,14 @@ impl SyncStrategy for Strategy {
     /// Reads the portfolio, logging in again once if the session expired, and validates both
     /// parts before the commit writes either.
     async fn fetch(&self, state: &AppState, job: &SyncJob) -> JobResult<Portfolio> {
-        let portfolio = match job
-            .read_snapshot(state, || adapter::fetch_portfolio(state, &job.plain_state))
-            .await
-        {
-            Ok(portfolio) => portfolio,
-            Err(JobError::Sync(e))
-                if template().code_of(&e) == SidecarErrorCode::SessionExpired =>
-            {
-                // One re-login per run, never a loop: its own failure ends the run.
-                reauthenticate_and_fetch(state, job).await?
-            }
-            Err(e) => return Err(e),
-        };
+        let portfolio = template()
+            .read_with_renewal(
+                state,
+                job,
+                |state, _, session| Box::pin(adapter::fetch_portfolio(state, session)),
+                renew(state, job),
+            )
+            .await?;
         validate_portfolio(&portfolio)?;
         Ok(portfolio)
     }
@@ -588,19 +527,6 @@ impl SyncStrategy for Strategy {
                 .map_or(0, Vec::len),
             portfolio.life.as_ref().map_or(0, Vec::len)
         )
-    }
-
-    /// A rejected password must not be replayed by every scheduled sync: the site may lock it.
-    async fn on_failure(
-        &self,
-        _conn: &mut DbHandle<'_>,
-        session: &mut SidecarSession,
-        code: SidecarErrorCode,
-    ) -> JobResult<()> {
-        if code == SidecarErrorCode::InvalidCredentials {
-            session.encrypted_credentials = None;
-        }
-        Ok(())
     }
 }
 

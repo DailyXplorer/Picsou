@@ -29,7 +29,7 @@ use super::sidecar::session;
 use super::sidecar::template::error;
 use super::sidecar::web::{SidecarInitiate, SidecarSessionState, consume};
 use super::sidecar::{
-    AuthInitResponse, JobError, JobResult, SidecarClient, SidecarSession, SidecarSyncStatus,
+    AuthInitResponse, JobResult, Renewal, SidecarClient, SidecarSession, SidecarSyncStatus,
     SyncError, SyncJob, SyncStrategy, SyncTemplate,
 };
 use crate::AppState;
@@ -727,58 +727,26 @@ fn expired(message: &str) -> SyncError {
     error(SidecarErrorCode::SessionExpired, message)
 }
 
-/// The site's sessions last minutes, so nearly every scheduled sync lands here: the stored login
-/// replayed unattended with the previous session, the renewed session written over the running
-/// one. A login that still asks for a second factor cannot be finished and reads as expired.
-async fn reauthenticate_and_fetch(
-    state: &AppState,
-    job: &SyncJob,
-    credentials: Option<Credentials>,
-) -> JobResult<Listing> {
-    let Some(credentials) = credentials else {
-        return Err(expired("CIC session expired").into());
-    };
-    let result = post_initiate(
-        state,
-        &login_body(&credentials, Some(&job.plain_state), true),
-    )
-    .await?;
-    if result.mfa_required {
-        tracing::info!(
-            "CIC asks for a new second factor (member={}; type={})",
-            job.member_id,
-            result.mfa_type.as_deref().unwrap_or("null")
-        );
-        return Err(expired("CIC requires a new second factor").into());
-    }
-    let new_state = result
-        .session_state
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| error(SidecarErrorCode::InvalidData, "CIC returned no session"))?;
-    template().save_renewal(state, job, &new_state).await?;
-    tracing::info!(
-        "CIC re-logged in with stored credentials (member={})",
-        job.member_id
-    );
-    fetch_accounts(state, &new_state, credentials.site).await
+async fn renew(state: &AppState, job: &SyncJob, site: Site) -> JobResult<Renewal> {
+    // A previous session may only accompany a login at the original site.
+    let credentials = template()
+        .stored_login(state, job, |plain| {
+            Credentials::parse(plain).filter(|login| login.site == site)
+        })
+        .await?;
+    let body = login_body(&credentials, Some(&job.plain_state), true);
+    Renewal::from_login(post_initiate(state, &body).await?)
 }
 
-/// What the running sync's session says about its login: the site its accounts are read from,
-/// and the stored credentials when they can log in again. A session that is gone, replaced, or
-/// whose credentials name an unknown site is read from no site at all.
-async fn login_of(state: &AppState, job: &SyncJob) -> JobResult<(Site, Option<Credentials>)> {
+/// Keep only the site during the account read. The member may disconnect
+/// or replace the session before the bank reports an expiry.
+async fn site_of(state: &AppState, job: &SyncJob) -> JobResult<Site> {
     let current = session::find(&state.db, BANK, job.member_id)
         .await?
-        .filter(|s| s.id == job.session_id)
-        .filter(|s| s.active && s.sync_status == SidecarSyncStatus::Running)
+        .filter(|s| s.id == job.session_id && s.active && s.is_running())
         .ok_or_else(|| expired("CIC session changed"))?;
-    let site = Site::of_session(state, &current)
-        .ok_or_else(|| expired("Stored CIC credentials are unreadable"))?;
-    let credentials = current
-        .encrypted_credentials
-        .and_then(|encrypted| state.crypto.decrypt(&encrypted).ok())
-        .and_then(|plain| Credentials::parse(&plain));
-    Ok((site, credentials))
+    Ok(Site::of_session(state, &current)
+        .ok_or_else(|| expired("Stored CIC credentials are unreadable"))?)
 }
 
 pub struct PreparedAccount {
@@ -874,19 +842,15 @@ impl SyncStrategy for Strategy {
     type Prepared = Fetched;
 
     async fn fetch(&self, state: &AppState, job: &SyncJob) -> JobResult<Fetched> {
-        let (site, credentials) = login_of(state, job).await?;
-        let listing = match job
-            .read_snapshot(state, || fetch_accounts(state, &job.plain_state, site))
-            .await
-        {
-            Ok(listing) => listing,
-            Err(JobError::Sync(e))
-                if template().code_of(&e) == SidecarErrorCode::SessionExpired =>
-            {
-                reauthenticate_and_fetch(state, job, credentials).await?
-            }
-            Err(e) => return Err(e),
-        };
+        let site = site_of(state, job).await?;
+        let listing = template()
+            .read_with_renewal(
+                state,
+                job,
+                |state, _, session| Box::pin(fetch_accounts(state, session, site)),
+                renew(state, job, site),
+            )
+            .await?;
         Ok(Fetched {
             accounts: prepare_accounts(listing.accounts)?,
             categories_read: listing.categories_read,
@@ -925,19 +889,6 @@ impl SyncStrategy for Strategy {
 
     fn describe(&self, fetched: &Fetched) -> String {
         format!("accounts={}", fetched.accounts.len())
-    }
-
-    async fn on_failure(
-        &self,
-        _conn: &mut DbHandle<'_>,
-        session: &mut SidecarSession,
-        code: SidecarErrorCode,
-    ) -> JobResult<()> {
-        // A rejected password must not be replayed by every scheduled sync.
-        if code == SidecarErrorCode::InvalidCredentials {
-            session.encrypted_credentials = None;
-        }
-        Ok(())
     }
 }
 

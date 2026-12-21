@@ -1086,6 +1086,48 @@ async fn an_expired_session_logs_in_again_once_with_the_stored_login_then_reads(
 }
 
 #[tokio::test]
+async fn scheduled_renewal_does_not_restart_the_read_retry_budget() {
+    let sidecar = MockServer::start().await;
+    expiring_accounts(&sidecar).await;
+    relogin_attempt(
+        &sidecar,
+        json!({"status": "DONE", "sessionState": "renewed"}),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/accounts"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"sessionState": "renewed"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .insert_header("X-Picsou-Upstream-Transient", "1")
+                .set_body_json(json!({"detail":"UPSTREAM_UNAVAILABLE"})),
+        )
+        .expect(1)
+        .mount(&sidecar)
+        .await;
+    let app = docker_app(&sidecar.uri()).await;
+    let (client, member_id) = admin(&app).await;
+    super::support::store_session(&app, BANK, member_id, "old").await;
+    assert_eq!(enable(&client).await.status, 200);
+    picsou::sync::member_sync::resync_scheduled(&app.state, member_id).await;
+    settle(&app).await;
+    assert_eq!(
+        paths(&sidecar, "POST").await,
+        ["/accounts", "/remote/relogin", "/accounts"]
+    );
+    let session = session_of(&app, BANK, member_id).await.unwrap();
+    assert!(session.active && session.last_successful_sync_at.is_none());
+    assert_eq!(
+        app.state.crypto.decrypt(&session.session_state).unwrap(),
+        "renewed"
+    );
+    let status = client.get("/api/amex/status").send().await.json();
+    assert_eq!(status["lastSyncError"], "UPSTREAM_UNAVAILABLE");
+}
+
+#[tokio::test]
 async fn a_refused_login_is_wiped_and_the_run_ends_session_expired() {
     let sidecar = MockServer::start().await;
     expiring_accounts(&sidecar).await;

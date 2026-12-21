@@ -470,6 +470,9 @@ were saved after a successful login, an expired session triggers one unattended
 re-login; it is accepted only when the bank does not require MFA. Invalid
 credentials are erased to avoid repeatedly submitting a changed password, and
 disconnect removes saved credentials with the session.
+The [renewal handler](bank-sync.md#renewing-after-an-explicit-expiry) saves
+the new session before reading balances. If that read fails during an outage,
+the next scheduled import can reuse the new session.
 
 BoursoBank sends an expired session from the home page to `/se-deconnecter?expire=1`, whose next
 hop leaves for `clients.boursorama.com`. The in-process connector follows redirects on the base

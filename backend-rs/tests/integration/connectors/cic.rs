@@ -403,6 +403,65 @@ async fn a_soft_deleted_account_is_not_resurrected() {
 }
 
 #[tokio::test]
+async fn disconnect_during_the_read_cancels_unattended_renewal() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    // Hold the expiry response until disconnect has committed. The old
+    // worker must never initiate a login, even if a new session exists.
+    let reading = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let started = reading.clone();
+    let release = resume.clone();
+    let logins = attempts.clone();
+    let router = axum::Router::new()
+        .route(
+            "/accounts/listing",
+            axum::routing::post(async move || {
+                started.notify_one();
+                release.notified().await;
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"detail":"SESSION_EXPIRED"})),
+                )
+            }),
+        )
+        .route(
+            "/initiate",
+            axum::routing::post(async move || {
+                logins.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::UNAUTHORIZED
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let app = TestApp::builder().with_admin().env(URL, url).spawn().await;
+    let (client, member_id) = admin(&app).await;
+    store_with_credentials(&app, member_id, "before").await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        reading.notified().await;
+        assert_eq!(client.delete("/api/cic/session").send().await.status, 204);
+        store_with_credentials(&app, member_id, "replacement").await;
+        resume.notify_one();
+        settle(&app).await;
+    })
+    .await
+    .expect("disconnect must not wait on a bank response");
+    task.abort();
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    let session = session_of(&app, BANK, member_id).await.unwrap();
+    assert_eq!(
+        app.state.crypto.decrypt(&session.session_state).unwrap(),
+        "replacement"
+    );
+    assert_eq!(status(&client).await["syncStatus"], "IDLE");
+}
+
+#[tokio::test]
 async fn an_expired_session_logs_in_again_with_the_stored_credentials_and_the_previous_session() {
     let sidecar = MockServer::start().await;
     Mock::given(method("POST"))

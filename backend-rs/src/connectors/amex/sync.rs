@@ -21,7 +21,7 @@ use crate::connectors::sidecar::cookie_renewal::account_renewal;
 use crate::connectors::sidecar::session;
 use crate::connectors::sidecar::template::error;
 use crate::connectors::sidecar::{
-    CallError, JobError, JobResult, SessionStatusResponse, SidecarClient, SidecarHttp,
+    CallError, JobResult, Renewal, SessionStatusResponse, SidecarClient, SidecarHttp,
     SidecarSession, SyncError, SyncJob, SyncStrategy, SyncTemplate,
 };
 use crate::error::{AppError, AppResult};
@@ -330,15 +330,14 @@ impl SyncStrategy for Strategy {
     /// Reads the accounts; a session the sidecar reports expired is logged in again once, with the
     /// member's stored login, when they opted in.
     async fn fetch(&self, state: &AppState, job: &SyncJob) -> JobResult<Vec<PreparedAccount>> {
-        match fetch_accounts(state, job, &job.plain_state).await {
-            Err(JobError::Sync(e))
-                if template().code_of(&e) == SidecarErrorCode::SessionExpired =>
-            {
-                // One relogin per run, never a loop: the second read's failure ends the run.
-                relogin_and_fetch(state, job, e).await
-            }
-            other => other,
-        }
+        template()
+            .read_with_renewal(
+                state,
+                job,
+                |state, job, session| Box::pin(fetch_accounts(state, job, session)),
+                renew(state, job),
+            )
+            .await
     }
 
     async fn commit(
@@ -388,12 +387,8 @@ async fn fetch_accounts(
         (ACCOUNTS_TIMEOUT, "Could not fetch Amex accounts")
     };
     let body = Value::Object(body);
-    let mut payload: Value = job
-        .read_snapshot(state, || async {
-            client(state)
-                .post("/accounts", &body, timeout, message, None)
-                .await
-        })
+    let mut payload: Value = client(state)
+        .post("/accounts", &body, timeout, message, None)
         .await?;
     // The original list contract is still used when no cookies changed.
     // Never repeat a read with the old session once a renewal arrived.
@@ -453,20 +448,11 @@ fn relogin_unavailable() -> SyncError {
     )
 }
 
-/// The session expired mid-sync: with a stored login the sidecar types it into the member's
-/// Firefox profile (a trusted device, so no code), then the accounts are read once more with the
-/// session it returns. Without a usable stored login, or when AMEX asks for a code or refuses the
-/// login, the run ends as `expired` (SESSION_EXPIRED); a refused login, or one that no longer
-/// decrypts, is wiped. A relogin that cannot finish for a reason that may pass (budget spent,
-/// sidecar busy or down, no outcome in time) ends UPSTREAM_UNAVAILABLE and keeps the session
-/// active, so the next run retries it.
-async fn relogin_and_fetch(
-    state: &AppState,
-    job: &SyncJob,
-    expired: SyncError,
-) -> JobResult<Vec<PreparedAccount>> {
+/// Only the opt-in browser flow can renew this session. A code request
+/// requires the member. A temporary outage leaves the next run eligible.
+async fn renew(state: &AppState, job: &SyncJob) -> JobResult<Renewal> {
     if !auto_reconnect_available(state) {
-        return Err(expired.into());
+        return Ok(Renewal::NeedsMember);
     }
     // A disconnect deletes the session row, then forgets the member's profile under this lock. The
     // login is read, and the start sent, only under it and only while the row exists: a disconnect
@@ -474,8 +460,8 @@ async fn relogin_and_fetch(
     // with the login typed, and a login saved meanwhile is the one sent, never an older copy.
     let logins = webview_logins(state);
     let start_guard = logins.relogin_start.lock().await;
-    let Some(encrypted) = running_credentials(state, job).await? else {
-        return Err(expired.into());
+    let Some(encrypted) = template().running_credentials(state, job).await? else {
+        return Ok(Renewal::NeedsMember);
     };
     // Only the type is kept: neither the stored value nor what it decrypted to belongs in a log.
     let (credentials, unreadable) = match state.crypto.decrypt(&encrypted).map(Zeroizing::new) {
@@ -488,8 +474,10 @@ async fn relogin_and_fetch(
             "Amex stored credentials are unreadable and were cleared (member={}; type={unreadable})",
             job.member_id
         );
-        clear_stored_credentials(state, job.session_id, job.member_id, &encrypted).await?;
-        return Err(expired.into());
+        template()
+            .forget_attempted_login(state, job, &encrypted)
+            .await?;
+        return Ok(Renewal::NeedsMember);
     };
     if !state
         .limits
@@ -528,28 +516,23 @@ async fn relogin_and_fetch(
         return Err(relogin_unavailable().into());
     };
     match await_relogin(state, &process_id).await {
-        Relogin::Done(new_state) => {
-            replace_session_state(state, job, &new_state).await?;
-            tracing::info!(
-                "Amex re-logged in with stored credentials (member={})",
-                job.member_id
-            );
-            fetch_accounts(state, job, &new_state).await
-        }
+        Relogin::Done(new_state) => Renewal::from_state(Some(new_state)),
         Relogin::Failed(Some(SidecarErrorCode::InvalidCredentials)) => {
             tracing::warn!(
                 "Amex refused the stored credentials, which were cleared (member={})",
                 job.member_id
             );
-            clear_stored_credentials(state, job.session_id, job.member_id, &encrypted).await?;
-            Err(expired.into())
+            template()
+                .forget_attempted_login(state, job, &encrypted)
+                .await?;
+            Ok(Renewal::NeedsMember)
         }
         Relogin::Failed(Some(SidecarErrorCode::SessionExpired)) => {
             tracing::warn!(
                 "Amex asked for a code on the automatic relogin (member={})",
                 job.member_id
             );
-            Err(expired.into())
+            Ok(Renewal::NeedsMember)
         }
         Relogin::Failed(code) => {
             tracing::warn!(
@@ -623,67 +606,6 @@ async fn relogin_status(state: &AppState, process_id: &str, timeout: Duration) -
         Some("FAILED") => Relogin::Failed(BANK.parse(bridge.error_code.as_deref())),
         _ => Relogin::Lost,
     }
-}
-
-/// The encrypted credentials of the job's session, if it is still the active running one.
-async fn running_credentials(state: &AppState, job: &SyncJob) -> JobResult<Option<String>> {
-    let mut tx = state.db.begin().await?;
-    let found = session::find_by_id_for_update(&mut tx, job.session_id, job.member_id).await?;
-    tx.commit().await?;
-    Ok(found
-        .filter(|s| s.active && s.is_running())
-        .and_then(|s| s.encrypted_credentials))
-}
-
-/// Stores the session the relogin returned on the running row, under the member lock, keeping the
-/// credentials; the row replaced or finished meanwhile ends the run as SESSION_EXPIRED.
-async fn replace_session_state(state: &AppState, job: &SyncJob, new_state: &str) -> JobResult<()> {
-    let encrypted_state = state.crypto.encrypt(new_state)?;
-    let mut tx = state.db.begin().await?;
-    members::lock_or_throw(&mut tx, job.member_id).await?;
-    let updated =
-        match session::find_by_id_for_update(&mut tx, job.session_id, job.member_id).await? {
-            Some(mut current) if current.active && current.is_running() => {
-                let now = state.clock.now();
-                current.update_session_state(encrypted_state, now);
-                session::save(&mut tx, &current, now).await?;
-                true
-            }
-            _ => false,
-        };
-    tx.commit().await?;
-    if updated {
-        Ok(())
-    } else {
-        Err(error(
-            SidecarErrorCode::SessionExpired,
-            "The American Express session changed",
-        )
-        .into())
-    }
-}
-
-/// Clears a session's stored credentials, under the member lock, if it is still in flight and
-/// still holds the ciphertext the run attempted: credentials a member stored while the relogin
-/// was pending are a newer opt-in and stay.
-async fn clear_stored_credentials(
-    state: &AppState,
-    session_id: i64,
-    member_id: i64,
-    attempted: &str,
-) -> JobResult<()> {
-    let mut tx = state.db.begin().await?;
-    members::lock_or_throw(&mut tx, member_id).await?;
-    if let Some(mut current) =
-        session::find_by_id_for_update(&mut tx, session_id, member_id).await?
-        && current.is_sync_in_flight()
-        && current.encrypted_credentials.as_deref() == Some(attempted)
-    {
-        current.encrypted_credentials = None;
-        session::save(&mut tx, &current, state.clock.now()).await?;
-    }
-    tx.commit().await?;
-    Ok(())
 }
 
 /// Opts in: stores the login and password, encrypted, on the member's AMEX session row.

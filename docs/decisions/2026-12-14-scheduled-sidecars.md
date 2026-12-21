@@ -29,7 +29,7 @@ It reads the member's current status right before each decision. Inactive
 sessions report their last error or a missing connection. An existing job
 covers this run even if it finishes before a second request reaches the queue.
 Each queue still checks the active session under lock before submitting work.
-Each strategy owns provider calls and any previously authorised renewal.
+Each strategy owns its provider calls and the conditions for using a saved login.
 A failure to start a queued worker goes through the same failure handler as
 a failed import.
 
@@ -90,6 +90,27 @@ This supersedes only the scheduling exclusions in the
 [Caisse d'Épargne](2026-10-07-caisse-epargne-httpx-sidecar.md) and
 [DEGIRO](2026-08-05-degiro-session-only-no-stored-totp.md) decisions.
 Credential storage and approval rules remain unchanged.
+
+### Renewal after an explicit expiry
+
+American Express, BoursoBank, CIC, CMES and CORUM use
+[`SyncTemplate::read_with_renewal`](../../backend-rs/src/connectors/sidecar/template/renewal.rs).
+Only a `SESSION_EXPIRED` result from the account or portfolio read can
+start a renewal. The worker reads the current login from the same member's
+active, running session after that result. A disconnect or a replacement
+during the read prevents the old worker from using stored credentials.
+The database transaction ends before contacting the provider.
+
+The adapter either supplies the new session, asks for the member or returns
+a failure. The template saves a grant before reading once with it. That read
+has no further retry or renewal. An unavailable service leaves the next
+scheduled run eligible. A new approval requires the member.
+
+The profile lock and attempt limit for American Express, the site check
+for CIC and Crédit Mutuel, and the per-member limit for CORUM remain in
+their adapters. American Express lets members replace the saved login
+without changing the session. A late refusal can erase only the exact
+credentials the worker used.
 
 ## Alternatives considered
 

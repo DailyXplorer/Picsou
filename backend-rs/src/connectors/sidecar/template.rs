@@ -3,6 +3,8 @@
 //! session can be committed separately before the financial import. Results for disconnected
 //! or replaced sessions are discarded.
 
+pub(super) mod renewal;
+
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,16 +145,6 @@ pub trait SyncStrategy: Send + Sync + 'static {
     /// A short count for the completion log line, such as "accounts=3".
     fn describe(&self, _prepared: &Self::Prepared) -> String {
         String::new()
-    }
-
-    /// Runs before a failure is recorded on the session, inside the same transaction.
-    async fn on_failure(
-        &self,
-        _conn: &mut DbHandle<'_>,
-        _session: &mut SidecarSession,
-        _code: SidecarErrorCode,
-    ) -> JobResult<()> {
-        Ok(())
     }
 
     /// Whether an unexpected failure is logged by type only, because its message may carry payload.
@@ -797,9 +789,6 @@ impl<S: SyncStrategy> SyncTemplate<S> {
                 );
                 return Ok(());
             }
-            self.strategy
-                .on_failure(&mut tx.as_handle(), &mut current, code)
-                .await?;
             let now = state.clock.now();
             current.mark_failed(code, now)?;
             session::save(&mut tx, &current, now).await?;

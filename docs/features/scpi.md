@@ -113,10 +113,10 @@ read before the delete clears it; such an account is manual and has no external 
 (`lockMemberForAccountDeletion`) before writing the account, the same order as the sync's
 `commitPortfolio`, so a deletion and a running sync cannot deadlock.
 
-The sync follows `CmesSyncService`: when the sidecar answers `SESSION_EXPIRED` to the portfolio
-read and credentials are stored, `reauthenticateAndFetch` logs in again through the sidecar's
-`/initiate` (CORUM has no second factor), replaces the stored session and reads with it. One
-re-login per run, never a loop: a fresh session that expires too ends the run as
+When the portfolio read returns `SESSION_EXPIRED` and the member saved a login,
+the [shared renewal handler](bank-sync.md#renewing-after-an-explicit-expiry)
+calls CORUM's adapter once. It saves the granted session before reading the
+portfolio again. A fresh session that expires too ends the run as
 `SESSION_EXPIRED`. Without stored credentials an expired session turns inactive and the panel
 asks to reconnect, as before. `INVALID_CREDENTIALS` on the re-login clears the credentials (so a
 rejected password is not replayed daily) and turns the session inactive. Stored credentials that no

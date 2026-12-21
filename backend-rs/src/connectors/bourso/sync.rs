@@ -16,12 +16,10 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::connectors::sidecar::pending::{Pending, PendingLogins};
-use crate::connectors::sidecar::session;
 use crate::connectors::sidecar::template::error;
 use crate::connectors::sidecar::{
-    AuthInitResponse, JobError, JobResult, SessionStatusResponse, SidecarClient, SidecarInitiate,
-    SidecarSession, SidecarSessionState, SidecarSyncStatus, SyncError, SyncJob, SyncStrategy,
-    SyncTemplate,
+    AuthInitResponse, JobResult, Renewal, SessionStatusResponse, SidecarClient, SidecarInitiate,
+    SidecarSession, SidecarSessionState, SyncError, SyncJob, SyncStrategy, SyncTemplate,
 };
 use crate::error::{AppError, AppResult};
 use crate::ledger::accounts::{self, NewAccount};
@@ -31,7 +29,7 @@ use crate::ledger::prices::PriceNeeds;
 use crate::ledger::providers::BOURSO as PROVIDER;
 use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SidecarTransaction, SourceSyncResult};
 use crate::ledger::sync_values::{
-    clean, error_code, limit, lines_close, money_close, sum_complete, weighted_average,
+    clean, limit, lines_close, money_close, sum_complete, weighted_average,
 };
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::ledger::{holdings, members, sidecar_import, snapshots};
@@ -206,16 +204,14 @@ impl SyncStrategy for Strategy {
     type Prepared = Snapshot;
 
     async fn fetch(&self, state: &AppState, job: &SyncJob) -> JobResult<Snapshot> {
-        let fetched = match job
-            .read_snapshot(state, || fetch_accounts(state, &job.plain_state))
-            .await
-        {
-            Ok(fetched) => fetched,
-            Err(JobError::Sync(e)) if code_of(&e) == SidecarErrorCode::SessionExpired => {
-                reauthenticate_and_fetch(state, job).await?
-            }
-            Err(e) => return Err(e),
-        };
+        let fetched = template()
+            .read_with_renewal(
+                state,
+                job,
+                |state, _, session| Box::pin(fetch_accounts(state, session)),
+                renew(state, job),
+            )
+            .await?;
         Ok(prepare_accounts(state, fetched).await?)
     }
 
@@ -268,22 +264,6 @@ impl SyncStrategy for Strategy {
             prepared.skipped.len()
         )
     }
-
-    async fn on_failure(
-        &self,
-        _conn: &mut DbHandle<'_>,
-        session: &mut SidecarSession,
-        code: SidecarErrorCode,
-    ) -> JobResult<()> {
-        if code == SidecarErrorCode::InvalidCredentials {
-            session.encrypted_credentials = None;
-        }
-        Ok(())
-    }
-}
-
-fn code_of(error: &SyncError) -> SidecarErrorCode {
-    error_code(error.code(), BANK, SidecarErrorCode::UpstreamUnavailable)
 }
 
 async fn sidecar_initiate(
@@ -554,67 +534,13 @@ fn parse_credentials(value: &str) -> Option<Credentials> {
     })
 }
 
-fn expired(message: &str) -> SyncError {
-    error(SidecarErrorCode::SessionExpired, message)
-}
-
-/// The stored session expired: logs in again with the stored credentials, once, and fetches with
-/// the fresh session. A login that asks for the app push cannot run unattended.
-async fn reauthenticate_and_fetch(state: &AppState, job: &SyncJob) -> JobResult<Fetched> {
-    let current = {
-        let mut tx = state.db.begin().await?;
-        let found = session::find_by_id_for_update(&mut tx, job.session_id, job.member_id).await?;
-        tx.commit().await?;
-        found
-    };
-    let Some(encrypted) = current
-        .filter(|s| s.active && s.sync_status == SidecarSyncStatus::Running)
-        .and_then(|s| s.encrypted_credentials)
-    else {
-        return Err(expired("BoursoBank session expired").into());
-    };
-    let credentials = state
-        .crypto
-        .decrypt(&encrypted)
-        .ok()
-        .and_then(|plain| parse_credentials(&plain))
-        .ok_or_else(|| expired("BoursoBank session expired"))?;
-    let result =
-        match sidecar_initiate(state, &credentials.customer_id, &credentials.password).await {
-            Ok(result) => result,
-            Err(e) => {
-                if code_of(&e) == SidecarErrorCode::InvalidCredentials {
-                    clear_stored_credentials(state, job).await?;
-                }
-                return Err(e.into());
-            }
-        };
-    if result.mfa_required {
-        return Err(expired("BoursoBank requires interactive validation").into());
-    }
-    let new_state = result
-        .session_state
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            error(
-                SidecarErrorCode::InvalidData,
-                "BoursoBank returned no session",
-            )
-        })?;
-    template().save_renewal(state, job, &new_state).await?;
-    Ok(fetch_accounts(state, &new_state).await?)
-}
-
-async fn clear_stored_credentials(state: &AppState, job: &SyncJob) -> Result<(), JobError> {
-    let mut tx = state.db.begin().await?;
-    if let Some(mut current) =
-        session::find_by_id_for_update(&mut tx, job.session_id, job.member_id).await?
-    {
-        current.encrypted_credentials = None;
-        session::save(&mut tx, &current, state.clock.now()).await?;
-    }
-    tx.commit().await?;
-    Ok(())
+async fn renew(state: &AppState, job: &SyncJob) -> JobResult<Renewal> {
+    let credentials = template()
+        .stored_login(state, job, parse_credentials)
+        .await?;
+    Renewal::from_login(
+        sidecar_initiate(state, &credentials.customer_id, &credentials.password).await?,
+    )
 }
 
 fn invalid(message: &str) -> SyncError {

@@ -145,6 +145,10 @@ login says which site it is for.
   unreadable: nothing is sent, and a sync of that session fails with `SESSION_EXPIRED`. A session
   without stored credentials reads as CIC. A login at one site does not replay the session stored
   for the other.
+- **Expiry during a read**: the worker keeps only the selected site while it
+  waits for accounts. On expiry the [renewal handler](bank-sync.md#renewing-after-an-explicit-expiry)
+  checks the running session again and requires the same site. Disconnecting
+  during the read prevents a later login, even if a new session already exists.
 - **Sidecar**: every body the backend sends for a Crédit Mutuel login carries
   `bank: "CREDIT_MUTUEL"` (`/initiate`, `/complete`, `/accounts/listing`). A CIC body carries no
   `bank`, so it is what it was. The in-process connector (`native_sidecars/cic.rs`) keeps one

@@ -1064,6 +1064,62 @@ async fn an_expired_session_logs_in_again_once_and_keeps_the_fresh_state() {
 }
 
 #[tokio::test]
+async fn a_renewed_session_survives_a_failed_read_and_is_reused_the_next_day() {
+    let sidecar = MockServer::start().await;
+    expired_accounts(&sidecar).await;
+    Mock::given(method("POST"))
+        .and(path("/initiate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "mfaRequired": false, "sessionState": "renewed"
+        })))
+        .expect(1)
+        .mount(&sidecar)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/accounts"))
+        .and(body_json(json!({"sessionState": "renewed"})))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&sidecar)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/accounts"))
+        .and(body_json(json!({"sessionState": "renewed"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([checking("5")])))
+        .expect(1)
+        .mount(&sidecar)
+        .await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (_, member_id) = admin(&app).await;
+    store_session_with_credentials(&app, member_id).await;
+    // The first scheduler tick establishes the baseline for missed slots.
+    app.state.jobs.catch_up.tick(Some(&app.state)).await;
+    super::support::next_daily_sync(&app).await;
+
+    let session = session_of(&app, BANK, member_id).await.unwrap();
+    assert!(session.active);
+    assert!(session.last_successful_sync_at.is_none());
+    assert_eq!(
+        app.state.crypto.decrypt(&session.session_state).unwrap(),
+        "renewed"
+    );
+    assert_eq!(
+        status(&app.login_admin().await).await["lastSyncError"],
+        "UPSTREAM_UNAVAILABLE"
+    );
+    assert_eq!(count(&app, "SELECT count(*) FROM account").await, 0);
+
+    super::support::next_daily_sync(&app).await;
+    // The test client's Picsou access token expired during the simulated day.
+    assert_eq!(
+        status(&app.login_admin().await).await["syncStatus"],
+        "SUCCESS"
+    );
+    assert_eq!(count(&app, "SELECT count(*) FROM account").await, 1);
+}
+
+#[tokio::test]
 async fn an_expired_session_that_cannot_log_in_unattended_asks_to_reconnect() {
     let without_credentials = MockServer::start().await;
     expired_accounts(&without_credentials).await;

@@ -20,5 +20,6 @@ pub mod web;
 pub use client::{CallError, RawResponse, SidecarClient, SidecarHttp};
 pub use error::{JobError, JobResult, SyncError};
 pub use session::{NewSession, SidecarSession, SidecarSyncStatus};
+pub(crate) use template::renewal::Renewal;
 pub use template::{SyncJob, SyncStrategy, SyncTemplate};
 pub use web::{AuthInitResponse, SessionStatusResponse, SidecarInitiate, SidecarSessionState};

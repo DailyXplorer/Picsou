@@ -75,9 +75,12 @@ the Desktop bridge normally return a list of cards. When an existing Amex
 cookie changes, they can instead return `{accounts, sessionState}` or, after
 a later collection failure, `{sessionState, collectionError}`. Picsou checks
 the cookie scope and the unchanged account token and enrichment, then saves
-the encrypted replacement before importing the cards. An explicit expiry
-still requires the user to sign in again. Upgrade the backend and the
-adapter together to use the extra response forms.
+the encrypted replacement before importing the cards. After explicit expiry,
+the [renewal handler](bank-sync.md#renewing-after-an-explicit-expiry) can use
+the existing Docker opt-in. The first read after a successful login gets
+one attempt. A temporary outage leaves the new session for the next run.
+Without that opt-in or when AMEX requests a code, the member signs in again.
+Upgrade the backend and the adapter together to use the extra response forms.
 
 `/accounts` has one account contract: `amountDue` (positive number or null), `dueDate` (ISO date or null), and `rewardPoints` (integer or null). `amountDue` comes from `remaining_statement_balance_amount`; `dueDate` comes from `GET /api/servicing/v1/financials/payments?status=scheduled` (`direct_debit_date`, falling back to `payment_due_date`), then captured date enrichment. `rewardPoints` is the `EARNED` total from `ReadLoyaltyTransactions.v3` for period index 0: miles earned during the current AMEX statement period. It is not the Flying Blue balance; that balance is unavailable from the current sidecar. AMEX returns this only in the logged-in browser. The removed Camoufox login captured it during the SMS login; the remote Firefox login does not (it stores the session cookies and the account token only), so a new login no longer refreshes it. `/accounts` passes on a value only when the account payload itself carries one, and the backend keeps the latest non-null value it ever received, so an account linked before this change keeps its last known points and a new one shows none. A server-side read at every sync was tried on a live account and refused by AMEX (`ReadLoyaltyTransactions.v3`: 400, `ReadLoyaltyAccounts.v2`: 502); follow-up in #1088. Logs contain URL paths without queries, key/type shape, and numeric non-zero/zero flags only—never response values.
 

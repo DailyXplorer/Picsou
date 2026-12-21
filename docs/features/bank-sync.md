@@ -519,11 +519,24 @@ cookie values and expiry dates within the same scope. The job reports the
 error without importing a portfolio. Yomoni commits a rotated token directly
 against the member's connection revision before requesting the portfolio.
 
-BoursoBank, CIC, CMES and CORUM also use `SyncTemplate::save_renewal` after
-their existing authorised sign-in flow. The write requires the same member,
-bank and active running session. If stale recovery has already queued the
-next attempt, the previous worker cannot fail that attempt. Neither path
-retries a login, stores new credentials or prolongs a revoked session.
+#### Renewing after an explicit expiry
+
+American Express, BoursoBank, CIC, CMES and CORUM share
+[`SyncTemplate::read_with_renewal`](../../backend-rs/src/connectors/sidecar/template/renewal.rs).
+Only the first read can use the scheduled transport retry. Only a
+`SESSION_EXPIRED` result starts the adapter's renewal. The adapter checks
+the current stored login and its own restrictions at that point. A second
+factor stops the run and leaves the decision to the member.
+
+The template encrypts a replacement and commits it before one final read.
+The write requires the same member, bank and active running session. If
+the final read fails, the new session survives and the last successful
+import time stays unchanged. If stale recovery has already queued the
+next attempt, the previous worker cannot fail that attempt.
+
+For a new connector, use this path only if its existing login flow supports
+unattended renewal. Keep login attempts out of the read callback. A source
+that only rotates a token during collection can use the snapshot path above.
 
 #### BPCE session renewal
 

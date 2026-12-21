@@ -217,6 +217,17 @@ impl SidecarSession {
         self.sync_status = SidecarSyncStatus::Failed;
         self.last_sync_completed_at = Some(completed_at);
         self.last_sync_error = Some(code);
+        // These logins belong to the session row. Forget a rejected password
+        // in the same commit as the failure, before another run can use it.
+        // AMEX manages a separate opt-in that can change during a running job.
+        if code == SidecarErrorCode::InvalidCredentials
+            && matches!(
+                self.bank,
+                SidecarBank::Bourso | SidecarBank::Cic | SidecarBank::Cmes | SidecarBank::Corum
+            )
+        {
+            self.encrypted_credentials = None;
+        }
         if self.bank.ends_session(code) {
             self.active = false;
         }
