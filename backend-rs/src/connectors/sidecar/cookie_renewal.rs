@@ -51,6 +51,7 @@ pub(crate) fn valid_rotation(bank: SidecarBank, original: &str, replacement: &st
             return None;
         }
         let domain = match bank {
+            SidecarBank::Bricks => Some("bricks.co"),
             SidecarBank::PremiereBrique => Some("lapremierebrique.fr"),
             SidecarBank::Lbp => Some("labanquepostale.fr"),
             SidecarBank::CaisseEpargne => Some("caisse-epargne.fr"),
@@ -107,7 +108,9 @@ fn decode(bank: SidecarBank, state: &str) -> Option<Value> {
             Some(jar)
         }
         SidecarBank::Lbp if state.len() <= 200_000 => serde_json::from_str(state).ok(),
-        SidecarBank::PremiereBrique | SidecarBank::Amex if state.len() <= 2_000_000 => {
+        SidecarBank::Bricks | SidecarBank::PremiereBrique | SidecarBank::Amex
+            if state.len() <= 2_000_000 =>
+        {
             serde_json::from_str(state).ok()
         }
         _ => None,

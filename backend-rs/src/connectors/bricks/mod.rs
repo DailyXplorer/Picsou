@@ -1,8 +1,8 @@
 //! Bricks.co: the member signs in with e-mail and password, then the code Bricks e-mails. The
 //! `bricks-auth` sidecar keeps the browser state as the session; each sync reads every
 //! crowdfunding contract (one CROWDFUNDING account each) and the wallet (one CHECKING account),
-//! and stores the refreshed browser state. Fail closed: nothing is written unless the contracts
-//! add up to Bricks' own total.
+//! and stores the refreshed browser state. A verified renewal can survive a failed import.
+//! Balances only change if the contracts add up to the provider's total.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -328,24 +328,46 @@ pub struct Strategy;
 impl SyncStrategy for Strategy {
     type Prepared = Prepared;
 
+    fn renewal_only_error(
+        &self,
+        original: &str,
+        replacement: &str,
+        code: &str,
+    ) -> Option<SidecarErrorCode> {
+        super::sidecar::cookie_renewal::verified_renewal(BANK, original, replacement, code)
+    }
+
     async fn fetch(&self, state: &AppState, job: &SyncJob) -> JobResult<Prepared> {
-        let raw: RawPortfolio = client(state)
+        let message = "Could not fetch the Bricks portfolio";
+        let payload = client(state)
             .post(
                 "/portfolio",
                 &json!({ "sessionState": job.plain_state }),
                 PORTFOLIO_TIMEOUT,
-                "Could not fetch the Bricks portfolio",
+                message,
                 Some(SidecarErrorCode::SessionExpired),
             )
             .await?;
-        Ok(prepare(raw)?)
+        let template = template();
+        template
+            .check_collection_result(state, job, &payload, message)
+            .await?;
+        // A full Bricks response requires both the reconciled snapshot and its session.
+        // Store the latter before the wallet transaction can roll back.
+        let raw = serde_json::from_value(payload)
+            .map_err(|_| error(SidecarErrorCode::UpstreamUnavailable, message))?;
+        let prepared = prepare(raw)?;
+        template
+            .save_renewal(state, job, &prepared.session_state)
+            .await?;
+        Ok(prepared)
     }
 
     async fn commit(
         &self,
         state: &AppState,
         conn: &mut DbHandle<'_>,
-        session: &mut SidecarSession,
+        _session: &mut SidecarSession,
         job: &SyncJob,
         prepared: &Prepared,
         synced_at: DateTime<Utc>,
@@ -426,8 +448,6 @@ impl SyncStrategy for Strategy {
             invested_eur: prepared.wallet_eur,
         };
         portfolio::write(state, conn, job.member_id, &wallet, &[], synced_at).await?;
-        // Bricks may rotate its session cookie on every visit; the template saves the row.
-        session.update_session_state(state.crypto.encrypt(&prepared.session_state)?, synced_at);
         Ok(())
     }
 

@@ -217,7 +217,7 @@
 | Louve Invest SCPI sync (official MCP server, OAuth, no sidecar) | 2026-11-17 | [louve-invest.md](./features/louve-invest.md) |
 | CORUM Life (assurance-vie) sync | 2026-11-05 | [corum-life.md](./features/corum-life.md) |
 | Yomoni assurance-vie | 2026-12-14 | [yomoni.md](./features/yomoni.md) |
-| Bricks.co connector (`bricks-auth` sidecar, Camoufox) | 2026-12-15 | [bricks.md](./features/bricks.md) |
+| Bricks.co connector (`bricks-auth` sidecar, Camoufox) | 2026-12-21 | [bricks.md](./features/bricks.md) |
 | La Première Brique connector and sidecar (`premiere-brique-auth`, Camoufox) | 2026-12-15 | [la-premiere-brique.md](./features/la-premiere-brique.md) |
 | Precious metals (gold bullion and coins) | 2026-11-06 | [precious-metals.md](./features/precious-metals.md) |
 | Ownership shares | 2026-08-10 | [account-ownership-shares.md](./features/account-ownership-shares.md) |

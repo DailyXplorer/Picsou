@@ -266,10 +266,38 @@ impl<S: SyncStrategy> SyncTemplate<S> {
         let Some(mut payload) = client.decode_json(message, &response)? else {
             return Ok(None);
         };
+        self.check_collection_result(state, job, &payload, message)
+            .await?;
+        let invalid = || error(SidecarErrorCode::UpstreamUnavailable, message);
+        let object = payload.as_object_mut().ok_or_else(invalid)?;
+        match object.remove("sessionState") {
+            Some(serde_json::Value::String(plain)) => {
+                if !plain.trim().is_empty() && !sync_values::java_is_blank(&plain) {
+                    self.save_renewal(state, job, &plain).await?;
+                }
+            }
+            None | Some(serde_json::Value::Null) => {}
+            Some(_) => return Err(invalid().into()),
+        }
+        Ok(Some(
+            serde_json::from_value(payload).map_err(|_| invalid())?,
+        ))
+    }
+
+    /// Handle a verified rotation with no portfolio before decoding any financial fields.
+    /// A connector that requires a full session alongside every successful snapshot can
+    /// validate both together and still share the strict error-only contract.
+    pub(crate) async fn check_collection_result(
+        &self,
+        state: &AppState,
+        job: &SyncJob,
+        payload: &serde_json::Value,
+        message: &str,
+    ) -> JobResult<()> {
         // A sidecar error envelope is never a renewal, even on a misreported HTTP 200.
         // Keep decoder errors out of logs: they may include values from the payload.
         let invalid = || error(SidecarErrorCode::UpstreamUnavailable, message);
-        let object = payload.as_object_mut().ok_or_else(invalid)?;
+        let object = payload.as_object().ok_or_else(invalid)?;
         if object.contains_key("detail") {
             return Err(invalid().into());
         }
@@ -294,18 +322,7 @@ impl<S: SyncStrategy> SyncTemplate<S> {
             self.save_renewal(state, job, plain).await?;
             return Err(error(code, message).into());
         }
-        match object.remove("sessionState") {
-            Some(serde_json::Value::String(plain)) => {
-                if !plain.trim().is_empty() && !sync_values::java_is_blank(&plain) {
-                    self.save_renewal(state, job, &plain).await?;
-                }
-            }
-            None | Some(serde_json::Value::Null) => {}
-            Some(_) => return Err(invalid().into()),
-        }
-        Ok(Some(
-            serde_json::from_value(payload).map_err(|_| invalid())?,
-        ))
+        Ok(())
     }
 
     /// The bank already issued this state, whether on a read or a permitted re-login.

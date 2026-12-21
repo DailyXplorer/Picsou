@@ -393,3 +393,80 @@ async fn codes_have_their_own_rate_limit_apart_from_sign_ins() {
         "a code is still checked after five sign-ins"
     );
 }
+
+#[tokio::test]
+async fn verified_cookie_renewal_survives_failed_collection() {
+    super::support::check_cookie_renewal(BANK, URL, "/portfolio", None, ".bricks.co").await;
+}
+
+#[tokio::test]
+async fn a_failed_collection_cannot_change_a_third_party_cookie_or_import_a_wallet() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, owner) = admin(&app).await;
+    let session = |first, third| {
+        json!({"cookies": [
+            {"name":"S","domain":"api.bricks.co","path":"/","value":first},
+            {"name":"T","domain":"other.invalid","path":"/","value":third}
+        ]})
+        .to_string()
+    };
+    let original = session("first", "third");
+    super::support::store_session(&app, BANK, owner, &original).await;
+    let mut mixed = portfolio(vec![], "0", "42", &session("new", "third"));
+    mixed["collectionError"] = json!("INVALID_DATA");
+    for invalid in [
+        mixed,
+        json!({"collectionError":"INVALID_DATA","sessionState":session("first","changed")}),
+    ] {
+        sidecar.reset().await;
+        answer(&sidecar, "/portfolio", invalid).await;
+        assert_eq!(client.post("/api/bricks/sync").send().await.status, 202);
+        settle(&app).await;
+        let status = client.get("/api/bricks/status").send().await.json();
+        assert_eq!(status["lastSyncError"], "UPSTREAM_UNAVAILABLE");
+        let saved = session_of(&app, BANK, owner).await.unwrap();
+        assert_eq!(
+            app.state.crypto.decrypt(&saved.session_state).unwrap(),
+            original
+        );
+        assert!(balances(&app).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_survives_rollback_of_the_account_write() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, owner) = admin(&app).await;
+    // Refuse the final status transition in the same transaction as the wallet.
+    let db = &app.state.db;
+    db.execute_batch(if db.is_sqlite() {
+        "CREATE TRIGGER refuse_commit BEFORE UPDATE ON sidecar_session \
+         WHEN NEW.sync_status = 'SUCCESS' BEGIN SELECT RAISE(ABORT, 'commit failed'); END;"
+    } else {
+        "CREATE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'commit failed'; END $$; \
+         CREATE TRIGGER refuse_commit BEFORE UPDATE ON sidecar_session \
+         FOR EACH ROW WHEN (NEW.sync_status = 'SUCCESS') EXECUTE FUNCTION refuse_commit();"
+    })
+    .await
+    .unwrap();
+    answer(
+        &sidecar,
+        "/portfolio",
+        portfolio(vec![], "0", "42", "renewed"),
+    )
+    .await;
+
+    let status = sync_stored(&app, &client, BANK, owner, BASE).await;
+
+    assert_eq!(status["lastSyncError"], "INTERNAL_ERROR");
+    assert_eq!(status["isActive"], true);
+    assert!(balances(&app).await.is_empty());
+    let saved = session_of(&app, BANK, owner).await.unwrap();
+    assert_eq!(
+        app.state.crypto.decrypt(&saved.session_state).unwrap(),
+        "renewed"
+    );
+}

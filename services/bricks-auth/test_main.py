@@ -307,6 +307,85 @@ class SavedSessionTest(unittest.IsolatedAsyncioTestCase):
 
 
 class BrowserSlotTest(unittest.IsolatedAsyncioTestCase):
+    async def login_then_read(self, *, otp=False, other_session=False):
+        def fake_context(value):
+            context = AsyncMock()
+            cookie = {"name": "S", "value": value, "domain": "api.bricks.co", "path": "/"}
+            context.storage_state.return_value = {"cookies": [cookie]}
+            context.cookies.return_value = [cookie]
+            return context
+
+        login = fake_context("first")
+        read = fake_context("other" if other_session else "first")
+        first = SimpleNamespace(new_context=AsyncMock(side_effect=[login, read]), close=AsyncMock(), is_connected=lambda: True)
+        other = SimpleNamespace(new_context=AsyncMock(return_value=read), close=AsyncMock(), is_connected=lambda: True)
+        camoufox = AsyncMock()
+        camoufox.__aenter__.side_effect = [first, other]
+        signed_in = (200, {"session": {"id": "s"}})
+        answers = [(200, {}), signed_in]
+        if otp:
+            answers = [(200, {"twoFactorRedirect": True, "twoFactorMethods": ["otp"]}),
+                       (200, {"status": True}), (200, {}), signed_in]
+        answers += [signed_in, (200, {"ongoing": [], "refunded": [], "total": {"value": 0}}),
+                    (200, {"portfolioCurrentValue": 0}), (200, {"totalBalance": 125})]
+        with (
+            patch.object(main, "AsyncCamoufox", return_value=camoufox),
+            patch.object(main, "_guard_requests", AsyncMock()) as guard,
+            patch.object(main, "_past_challenge", AsyncMock(return_value=True)),
+            patch.object(main, "_call", AsyncMock(side_effect=answers)),
+        ):
+            auth = await main.initiate(main.InitiateRequest(email="member@example.com", password="test"))
+            if otp:
+                auth = await main.complete(main.CompleteRequest(processId=auth["processId"], code="123456"))
+            login.close.assert_awaited_once()
+            session = json.dumps(await read.storage_state()) if other_session else auth["sessionState"]
+            snapshot = await main.portfolio(main.SessionRequest(sessionState=session))
+        self.assertEqual(snapshot["walletEur"], main.Decimal("1.25"))
+        self.assertEqual([call.args[0] for call in guard.await_args_list], [login, read])
+        read.close.assert_awaited_once()
+        first.close.assert_awaited_once()
+        self.assertEqual(main._browsers, 0)
+        return camoufox.__aenter__.await_count
+
+    async def test_first_import_reuses_the_process_but_closes_the_login_context(self):
+        for otp in (False, True):
+            with self.subTest(otp=otp):
+                self.assertEqual(await self.login_then_read(otp=otp), 1)
+
+    async def test_a_different_session_starts_its_own_browser(self):
+        self.assertEqual(await self.login_then_read(other_session=True), 2)
+
+    async def test_late_import_starts_a_fresh_process(self):
+        with patch.object(main._ready, "ttl_seconds", -1):
+            self.assertEqual(await self.login_then_read(), 2)
+
+    async def test_abandoned_first_import_releases_its_slot_on_expiry_or_shutdown(self):
+        for shutdown in (False, True):
+            with self.subTest(shutdown=shutdown):
+                context, browser, camoufox = AsyncMock(), AsyncMock(), AsyncMock()
+                await main._acquire_browser_slot()
+                self.assertTrue(await main._park_for_import(
+                    '{"cookies":[{"name":"S","value":"synthetic"}]}', context, browser, camoufox,
+                ))
+                context.close.assert_awaited_once()
+                self.assertEqual(main._browsers, 1)
+                if shutdown:
+                    await main._Cleanup().close_all()
+                else:
+                    with patch.object(main._ready, "ttl_seconds", -1):
+                        await main._ready.expire()
+                browser.close.assert_awaited_once()
+                camoufox.__aexit__.assert_awaited_once()
+                self.assertEqual(main._browsers, 0)
+
+    async def test_context_cleanup_failure_never_parks_the_browser(self):
+        context = AsyncMock()
+        context.close.side_effect = TimeoutError()
+        self.assertFalse(await main._park_for_import(
+            '{"cookies":[{"name":"S","value":"synthetic"}]}', context, AsyncMock(), AsyncMock(),
+        ))
+        self.assertEqual(len(main._ready), 0)
+
     async def test_a_browser_that_fails_to_construct_frees_its_slot(self):
         with patch.object(main, "AsyncCamoufox", side_effect=RuntimeError("no display")), \
                 self.assertRaises(RuntimeError):
@@ -477,8 +556,50 @@ class EndpointTest(unittest.TestCase):
         response = self.initiate((200, {"redirect": False}), (200, {"session": {"id": "s"}}))
         self.assertEqual(response.json()["sessionState"], '{"cookies":[]}')
 
+    def read_after_rotation(self, error, *, signed_in=True, domain=".bricks.co"):
+        cookie = {"name": "S", "domain": domain, "path": "/", "value": "original", "secure": True}
+        context = AsyncMock()
+        context.cookies.return_value = [dict(cookie, value="replacement", secure=False, expires=300)]
+        main._open.return_value = (None, None, context, object())
+        with patch.object(main, "_signed_in", AsyncMock(return_value=signed_in)), \
+                patch.object(main, "_get", AsyncMock(side_effect=error)):
+            response = self.client.post("/portfolio", json={"sessionState": json.dumps({"cookies": [cookie]})})
+        return response, context
+
+    def test_only_the_confirmed_rotation_survives_an_incomplete_read(self):
+        response, context = self.read_after_rotation(main.PortfolioFormatError("PORTFOLIO_INCOMPLETE"))
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(set(body), {"sessionState", "collectionError"})
+        self.assertEqual(body["collectionError"], "PORTFOLIO_INCOMPLETE")
+        self.assertEqual(json.loads(body["sessionState"]), {"cookies": [
+            {"name": "S", "domain": ".bricks.co", "path": "/", "value": "replacement", "secure": True, "expires": 300},
+        ]})
+        context.cookies.assert_awaited_once()
+        context.storage_state.assert_not_awaited()
+
+    def test_no_renewal_from_a_foreign_cookie_or_a_rejected_session(self):
+        for domain in ("other.invalid", "notbricks.co", "bricks.co.other.invalid"):
+            response, _ = self.read_after_rotation(main.PortfolioFormatError("INVALID_DATA"), domain=domain)
+            self.assertEqual((response.status_code, response.json()), (502, {"detail": "INVALID_DATA"}))
+        response, context = self.read_after_rotation(AssertionError(), signed_in=False)
+        self.assertEqual((response.status_code, response.json()), (401, {"detail": "SESSION_EXPIRED"}))
+        context.cookies.assert_not_awaited()
+        for status, code in ((401, "SESSION_EXPIRED"), (403, "CAPTCHA_BLOCKED")):
+            response, _ = self.read_after_rotation(main.HTTPException(status, code))
+            self.assertEqual((response.status_code, response.json()), (status, {"detail": code}))
+
+    def test_an_unclassified_forbidden_read_cannot_return_a_cookie_update(self):
+        cookie = {"name": "S", "domain": ".bricks.co", "path": "/", "value": "original"}
+        context = AsyncMock()
+        context.cookies.return_value = [dict(cookie, value="replacement")]
+        main._open.return_value = (None, None, context, object())
+        with patch.object(main, "_call", AsyncMock(side_effect=[(200, {"session": {"id": "s"}}), (403, None)])):
+            response = self.client.post("/portfolio", json={"sessionState": json.dumps({"cookies": [cookie]})})
+        self.assertEqual((response.status_code, response.json()), (403, {"detail": "UPSTREAM_FORMAT_CHANGED"}))
+
     def portfolio(self, read):
-        with patch.object(main, "_read_portfolio", read):
+        with patch.object(main, "_signed_in", AsyncMock(return_value=True)), patch.object(main, "_read_portfolio", read):
             return self.client.post("/portfolio", json={"sessionState": '{"cookies":[]}'})
 
     def test_a_portfolio_that_does_not_add_up_is_refused_with_its_code(self):

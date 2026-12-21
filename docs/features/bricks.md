@@ -1,6 +1,6 @@
 # Feature: Bricks.co connector (`bricks-auth`)
 
-> Last updated: 2026-12-15
+> Last updated: 2026-12-21
 
 ## Context
 
@@ -26,7 +26,12 @@ endpoints the app calls, as same-origin-with-credentials `fetch`es:
 2. `POST /complete` (process id, code) calls `POST /api/auth/two-factor/verify-otp`. A wrong code
    (400/401) leaves the attempt open (`INVALID_OTP`); a spent one (403) closes it
    (`AUTH_ATTEMPT_EXPIRED`). It returns the browser's cookies as `sessionState`.
-3. `POST /portfolio` (`sessionState`) restores those cookies and reads `/investor/portfolio/properties`,
+3. After successful authentication, the sidecar closes the login context immediately.
+   The first import can reuse the Firefox process for five seconds. It must present
+   the same session and still gets a fresh context with the request guard enabled.
+   A different session, new login, late import or disconnected process requires a
+   fresh browser. The idle process keeps its slot until claimed or closed.
+4. `POST /portfolio` (`sessionState`) restores those cookies and reads `/investor/portfolio/properties`,
    one `/investor/portfolio/properties/{id}` per ongoing contract,
    `/investor/portfolio/wealth/home-metrics` and `/customers/balances`. It answers every contract
    (refunded ones at 0), the contracts' total and the wallet in euros, with the refreshed
@@ -58,8 +63,16 @@ Each sync writes, under the provider `Bricks`:
   there.
 
 The backend repeats the sidecar's checks (EUR only, `snapshotComplete`, amounts in whole cents, the
-contracts adding up to `contractsTotalEur`) and writes nothing when one fails. The refreshed
-`sessionState` the sidecar returns replaces the stored one in the same transaction as the accounts.
+contracts adding up to `contractsTotalEur`). The accounts and the success status commit together.
+The [shared session write](bank-sync.md#keeping-a-replacement-session-when-an-import-fails)
+saves a replacement separately so a database rollback cannot undo the renewal.
+
+After Bricks confirms the member is signed in, the sidecar records any changes to existing
+Bricks cookie values and expiry dates. If a later read fails, it can return only this verified
+`sessionState` and a `collectionError`. The backend checks the cookie scope and the active job
+before saving the replacement. The import still fails and all balances stay unchanged.
+An expired session, CAPTCHA or other HTTP 403 cannot produce a renewal. No extra sign-in
+or keep-alive runs.
 
 ### Key files
 

@@ -18,6 +18,7 @@ Credentials, codes, session cookies and raw financial responses are never logged
 """
 
 import asyncio
+import hashlib
 import json
 import time
 import uuid
@@ -28,6 +29,7 @@ from decimal import Decimal
 from camoufox.async_api import AsyncCamoufox
 from fastapi import HTTPException
 from picsou_sidecar import PendingStore, configure_logging, create_app, otp_field_detail
+from picsou_sidecar.renewal import RenewalOnly, renewal_or_raise, renewed_cookies
 from playwright.async_api import (
     Browser,
     BrowserContext,
@@ -200,11 +202,47 @@ async def _dispose_pending_state(state: dict[str, Any]) -> None:
 
 
 _pending = PendingStore(dispose=_dispose_pending_state, log=log, ttl_seconds=PENDING_TTL_SECONDS)
+# Keep the process only. The login page and its storage are gone before the
+# credentials request returns. A late import follows the normal cold-start path.
+_ready = PendingStore(dispose=_dispose_pending_state, log=log, ttl_seconds=5, sweep_seconds=1, max_size=1)
+
+
+class _Cleanup:
+    async def sweeper(self) -> None:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(_pending.sweeper())
+            tasks.create_task(_ready.sweeper())
+
+    async def close_all(self) -> None:
+        await _pending.close_all()
+        await _ready.close_all()
+
+
 app = create_app(
     request_log=(log, "Bricks"),
-    background=_pending,
+    background=_Cleanup(),
     validation_detail=otp_field_detail(),
 )
+
+
+def _session_key(state: dict) -> str:
+    # Match the saved session exactly without retaining a second copy of the cookies.
+    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+
+
+async def _park_for_import(session: str, context: BrowserContext, browser: Browser, camoufox: AsyncCamoufox) -> bool:
+    state = _decode_session(session)
+    if not state["cookies"]:
+        return False
+    try:
+        await asyncio.wait_for(context.close(), timeout=RESOURCE_CLOSE_TIMEOUT_SECONDS)
+    except Exception:
+        # A failed close must never pass the process on to another request.
+        log.warning("Bricks login context cleanup failed")
+        return False
+    return await _ready.put(_session_key(state), {
+        "camoufox": camoufox, "browser": browser, "created_at": time.time(),
+    })
 
 
 def _is_allowed_url(url: str) -> bool:
@@ -236,15 +274,23 @@ async def _open(
     storage_state: dict[str, Any] | None = None,
 ) -> tuple[AsyncCamoufox, Browser, BrowserContext, Page]:
     """A browser on app.bricks.co past Cloudflare's challenge, or raises having released it."""
-    await _acquire_browser_slot()
+    ready = await _ready.take(_session_key(storage_state)) if storage_state else None
+    if ready and not ready["browser"].is_connected():
+        await _dispose_pending_state(ready)
+        ready = None
+    if not ready:
+        # A new login or another session has priority over an idle process.
+        await _ready.close_all()
+        await _acquire_browser_slot()
     camoufox: AsyncCamoufox | None = None
     browser: Browser | None = None
     context: BrowserContext | None = None
     try:
-        # Headful under the container's Xvfb (entrypoint.sh), like the other Camoufox
-        # sidecars; Camoufox sets a consistent Firefox user agent and fingerprint itself.
-        camoufox = AsyncCamoufox(headless=False, os="linux", locale="fr-FR", block_webrtc=True)
-        browser = await camoufox.__aenter__()
+        if ready:
+            camoufox, browser = ready["camoufox"], ready["browser"]
+        else:
+            camoufox = AsyncCamoufox(headless=False, os="linux", locale="fr-FR", block_webrtc=True)
+            browser = await camoufox.__aenter__()
         # Cookies only: restoring `origins` (localStorage) makes Playwright intercept a
         # throwaway page with bypassServiceWorker, which Camoufox's Firefox refuses while
         # service workers are blocked. Bricks keeps its session in cookies.
@@ -470,10 +516,14 @@ async def _call(
 
 
 async def _get(page: Page, path: str) -> Any:
-    """A read with a live session: 401 is the session gone, any other non-2xx a moved endpoint."""
+    """Only a 401 proves expiry. A refusal must stop the read without a renewal."""
     status, body = await _call(page, "GET", path)
     if status == 401:
         raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
+    if status == 403:
+        # A known challenge was already classified by _call. Preserve the refusal
+        # so renewal_or_raise cannot treat it as a collection error.
+        raise HTTPException(status_code=403, detail="UPSTREAM_FORMAT_CHANGED")
     if not 200 <= status < 300 or body is None:
         log.warning("Bricks read failed (status=%s)", status)
         raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
@@ -535,8 +585,11 @@ async def initiate(req: InitiateRequest) -> dict:
         if not body.get("twoFactorRedirect"):
             if not await _signed_in(page):
                 raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
+            session = await _session_state(context)
+            if await _park_for_import(session, context, browser, camoufox):
+                camoufox = browser = context = None
             return {"processId": None, "mfaRequired": False, "mfaType": None,
-                    "sessionState": await _session_state(context)}
+                    "sessionState": session}
 
         methods = body.get("twoFactorMethods")
         if not isinstance(methods, list) or "otp" not in methods:
@@ -582,7 +635,10 @@ async def complete(req: CompleteRequest) -> dict:
             raise HTTPException(status_code=410, detail="AUTH_ATTEMPT_EXPIRED")
         if status != 200 or not await _signed_in(page):
             raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
-        return {"sessionState": await _session_state(state["context"])}
+        session = await _session_state(state["context"])
+        if await _park_for_import(session, state["context"], state.get("browser"), state.get("camoufox")):
+            owned = False
+        return {"sessionState": session}
     except HTTPException:
         raise
     except Exception as exc:
@@ -593,8 +649,6 @@ async def complete(req: CompleteRequest) -> dict:
 
 
 async def _read_portfolio(page: Page) -> dict[str, Any]:
-    if not await _signed_in(page):
-        raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
     properties = await _get(page, PROPERTIES_PATH)
     ongoing, _ = contracts(properties)
     details = {}
@@ -606,30 +660,43 @@ async def _read_portfolio(page: Page) -> dict[str, Any]:
     return parse_snapshot(properties, details, metrics, balances)
 
 
-@app.post("/portfolio", response_model=PortfolioPayload)
-async def portfolio(req: SessionRequest) -> dict:
+def _first_party(cookie: dict) -> bool:
+    domain = cookie["domain"].lstrip(".").lower()
+    return domain == "bricks.co" or domain.endswith(".bricks.co")
+
+
+@app.post("/portfolio", response_model=PortfolioPayload | RenewalOnly)
+async def portfolio(req: SessionRequest) -> dict | RenewalOnly:
     """Every contract and the wallet, read in one browser session, with the refreshed session."""
     storage_state = _decode_session(req.sessionState)
     await _pending.expire()
+    replacement = None
     camoufox: AsyncCamoufox | None = None
     browser: Browser | None = None
     context: BrowserContext | None = None
     try:
         camoufox, browser, context, page = await _open(storage_state)
-        snapshot = await asyncio.wait_for(_read_portfolio(page), timeout=PORTFOLIO_READ_BUDGET_SECONDS)
-        snapshot["sessionState"] = await _session_state(context)
+        async with asyncio.timeout(PORTFOLIO_READ_BUDGET_SECONDS):
+            if not await _signed_in(page):
+                raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
+            # A later error page can replace the authenticated cookies with anonymous ones.
+            renewed = await renewed_cookies(context, storage_state["cookies"], in_scope=_first_party)
+            if renewed:
+                replacement = json.dumps({"cookies": renewed}, separators=(",", ":"))
+            snapshot = await _read_portfolio(page)
+            snapshot["sessionState"] = await _session_state(context)
         return PortfolioPayload.model_validate(snapshot).model_dump()
     except PortfolioFormatError as exc:
         log.warning("Bricks payload rejected (code=%s)", exc.code)
-        raise HTTPException(status_code=502, detail=exc.code) from exc
-    except ValidationError as exc:
-        raise HTTPException(status_code=502, detail="INVALID_DATA") from exc
-    except asyncio.TimeoutError as exc:
+        return renewal_or_raise(replacement, HTTPException(status_code=502, detail=exc.code))
+    except ValidationError:
+        return renewal_or_raise(replacement, HTTPException(status_code=502, detail="INVALID_DATA"))
+    except asyncio.TimeoutError:
         log.warning("Bricks portfolio read ran out of time")
-        raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE") from exc
-    except HTTPException:
-        raise
+        return renewal_or_raise(replacement, HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE"))
+    except HTTPException as exc:
+        return renewal_or_raise(replacement, exc)
     except Exception as exc:
-        raise _browser_failure(exc, "portfolio read") from exc
+        return renewal_or_raise(replacement, _browser_failure(exc, "portfolio read"))
     finally:
         await _close_resources(context, browser, camoufox)
