@@ -22,10 +22,6 @@ jobs:
         run: |
           set -eu
           test "$(uname -m)" = arm64
-          # Icon Composer requires Xcode 26, also on the macOS 15 runner.
-          xcode=$(python3 -c 'from pathlib import Path; print(max(Path("/Applications").glob("Xcode_26*.app"), key=lambda p: p.name))')
-          test -d "$xcode/Contents/Developer"
-          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
           version="$(node -p "require('./frontend/package.json').version")-alpha.$GITHUB_RUN_NUMBER"
           python3 .github/scripts/desktop_release.py stamp "$version"
           echo "VITE_APP_VERSION=$version" >> "$GITHUB_ENV"
@@ -37,12 +33,15 @@ jobs:
       - name: Distinguish the alpha in the Dock
         working-directory: desktop/src-tauri
         run: |
-          mkdir -p "$RUNNER_TEMP/car"
-          cp -R icons/Icon.icon "$RUNNER_TEMP/Icon.icon"
-          # The Alpha coin uses the dark ink background from the project palette.
-          node -e 'const fs=require("fs"),f=process.argv[1],icon=JSON.parse(fs.readFileSync(f));icon.fill.solid="srgb:0.05490,0.06667,0.08627,1.00000";fs.writeFileSync(f,JSON.stringify(icon))' "$RUNNER_TEMP/Icon.icon/icon.json"
-          xcrun actool "$RUNNER_TEMP/Icon.icon" --compile "$RUNNER_TEMP/car" --app-icon Icon --platform macosx --target-device mac --minimum-deployment-target 11.0 --output-partial-info-plist "$RUNNER_TEMP/car/p.plist"
-          cp "$RUNNER_TEMP/car/Assets.car" icons/
+          # Give the alpha the project's ink background using the bundled vector coin.
+          # The Tauri ICNS pipeline also works on hosts without Icon Composer.
+          node -e 'const fs=require("fs"),coin=fs.readFileSync("icons/Icon.icon/Assets/coin.svg","utf8");fs.writeFileSync(process.argv[1],coin.replace(/<svg[^>]*>/,m=>m+`<rect width="512" height="512" rx="108" fill="#0E1116"/>`))' "$RUNNER_TEMP/alpha.svg"
+          npx --yes @tauri-apps/cli@2.12.4 icon "$RUNNER_TEMP/alpha.svg" -o "$RUNNER_TEMP/alpha-icons"
+          for name in icon.png 32x32.png 128x128.png 128x128@2x.png icon.icns; do
+            cp "$RUNNER_TEMP/alpha-icons/$name" icons/
+          done
+          # Let the bundle use the generated ICNS instead of the release asset catalog.
+          node -e 'const fs=require("fs"),f="tauri.macos.conf.json",m=JSON.parse(fs.readFileSync(f));m.bundle.icon=m.bundle.icon.filter(x=>!x.endsWith(".car"));fs.writeFileSync(f,JSON.stringify(m))'
       - name: Build Picsou Alpha
         working-directory: desktop/src-tauri
         run: npx --yes @tauri-apps/cli@2.12.4 build --bundles app --config alpha.conf.json
