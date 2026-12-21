@@ -56,7 +56,7 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-function renderTab(props: { onOpenWiseJars?: () => void } = {}) {
+function renderTab(props: { onOpenWiseJars?: () => void } = {}, path = '/sync?tab=banks') {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -66,7 +66,7 @@ function renderTab(props: { onOpenWiseJars?: () => void } = {}) {
 
   function Wrapper({ children }: { children: ReactNode }) {
     return (
-      <MemoryRouter initialEntries={['/sync?tab=banks']}>
+      <MemoryRouter initialEntries={[path]}>
         <QueryClientProvider client={client}>{children}</QueryClientProvider>
       </MemoryRouter>
     )
@@ -99,6 +99,15 @@ describe('BankSyncTab retries', () => {
       return Promise.reject(new Error(`Unexpected GET ${url}`))
     })
   })
+
+  it.each([['bnp', 'BNP'], ['revolut', 'Revolut'], ['foreign-value', '']])(
+    'prefills only a known bank from %s without starting a second connection', async (origin, query) => {
+      apiGet.mockResolvedValue({ data: [] })
+      renderTab({}, `/sync?tab=banks&from=${origin}`)
+      expect(await screen.findByRole('searchbox')).toHaveValue(query)
+      expect(apiPost).not.toHaveBeenCalled()
+    },
+  )
 
   it('tracks concurrent retries per connection and blocks reconnect only on the active rows', async () => {
     const retryA = deferred<{ data: unknown[] }>()

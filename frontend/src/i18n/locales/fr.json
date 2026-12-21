@@ -1842,6 +1842,8 @@
       "noAccountsError": "Enable Banking a autorisé la connexion mais n'a partagé aucun compte. En mode restreint, Enable Banking ne renvoie que les comptes liés dans le Control Panel Enable Banking à l'application configurée pour cette instance Picsou (un compte Enable Banking séparé ne fonctionne pas ; pour les comptes personnels d'autres membres, un accès production non restreint auprès d'Enable Banking est nécessaire). Liez les comptes éligibles puis reconnectez-vous. Cela peut aussi arriver si aucun compte n'a été sélectionné sur l'écran de consentement de la banque.",
       "restrictedModeNote": "En mode restreint, seuls les comptes liés dans le Control Panel Enable Banking à l'application configurée par l'administrateur Picsou sont accessibles ici.",
       "initiateError": "Échec de la connexion",
+      "consentOption": "Pour les comptes courants, vous pouvez autoriser les synchronisations via Enable Banking si votre banque le propose. Cet accès reste valable jusqu’à l’expiration ou la révocation de votre accord.",
+      "searchConsent": "Chercher ma banque dans Enable Banking",
       "psd2ScopeNote": "Enable Banking synchronise vos comptes courants, et vos livrets quand votre banque les partage. Pour vos PEA et assurances-vie, utilisez les intégrations dédiées ou ajoutez-les manuellement.",
       "wiseJarsMissing": "Les Jars Wise ne passent par Enable Banking que s'ils sont sélectionnés dans le Control Panel Enable Banking. N'utilisez le connecteur Wise Jars que s'ils manquent ici, jamais les deux, sinon ils seront comptés en double.",
       "wiseJarsConnect": "Connecter les Jars",

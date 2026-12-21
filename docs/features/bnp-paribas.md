@@ -12,6 +12,10 @@ compte-titres) with their positions, life insurance (**balance only**, no positi
 Products Picsou does not recognise are listed under "Products not imported" by id and family code and are
 never guessed.
 
+For current accounts, the BNP page also offers a [search in Enable Banking](bank-sync.md#the-european-banks-page).
+Choose the right brand and country and check what the bank shares. Consent has
+its own lifetime. This option leaves the direct connector and its session intact.
+
 ## Sign-in
 
 1. The member picks the brand and types the customer number (7 to 10 digits).

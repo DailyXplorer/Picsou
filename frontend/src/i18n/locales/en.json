@@ -1842,6 +1842,8 @@
       "noAccountsError": "Enable Banking authorized the connection but shared no accounts. In restricted mode, Enable Banking only returns accounts linked in the Enable Banking Control Panel to the application configured for this Picsou instance (a separate Enable Banking account will not work, and syncing other members' personal accounts requires lifting the restriction with Enable Banking). Link eligible accounts there, then reconnect. This can also happen if no account was selected on the bank's consent screen.",
       "restrictedModeNote": "In restricted mode, only accounts linked in the Enable Banking Control Panel to the application configured by the Picsou administrator are accessible here.",
       "initiateError": "Connection failed",
+      "consentOption": "For current accounts, you can authorise sync through Enable Banking if your bank supports it. Access lasts until your consent expires or is revoked.",
+      "searchConsent": "Find my bank in Enable Banking",
       "psd2ScopeNote": "Enable Banking syncs current accounts, and savings accounts when your bank shares them. For PEA and life insurance: use Trade Republic, Boursobank, Finary, or add them manually.",
       "wiseJarsMissing": "Wise Jars only come through Enable Banking when selected in the Enable Banking Control Panel. Use the Wise Jars connector only if they are missing here, not both, or they will be counted twice.",
       "wiseJarsConnect": "Connect the Jars",

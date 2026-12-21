@@ -1,6 +1,6 @@
 # Feature: Bank Sync
 
-> Last updated: 2026-12-17
+> Last updated: 2026-12-21
 
 > **Status (1.3.0).** Enable Banking is the only provider. The Powens adapter of
 > the Java backend was experimental and untested, and was not carried over to the
@@ -354,6 +354,13 @@ Every public method of `EnableBankingBankConnector` maps **all** provider failur
 
 ### The European banks page
 
+A direct bank page with a `consentSearch` entry in the connector catalog offers
+a second route for current accounts. The shortcut passes the connector id to
+`?tab=banks&from=`. Only known ids supply a search term. The member can change
+the country and search before choosing an institution. A search starts no login
+and changes no existing account or session. The bank determines coverage and
+consent expiry. A direct session may still be needed for savings or investments.
+
 `BankSyncTab` shows the connected banks first, then "Add a bank" with the PSD2 note and the
 search, as wide as the other connectors' sign-in panels. With no connection the search stands
 alone. Each connection row gives its state in words
@@ -433,6 +440,21 @@ and holdings in the job transaction. A new draft disables automatic retries.
 A portal that rotates sessions during a read or exposes a different product
 needs its own `SyncStrategy`. Keep the shared controls, error contract and
 session lifecycle. See [the registration steps](../conventions/frontend.md#adding-a-browser-sidecar-provider).
+
+#### Choosing how to connect a bank
+
+Start with the institution and products available from a consent provider. When
+that covers the requested accounts, use the country picker and consent flow.
+A direct connector can advertise the same search via `consentSearch`. For an
+additional direct integration, reuse the existing Rust transport where possible.
+A browser service uses the same service name in `sidecars.tsv` and both Compose
+stacks, with an individual profile. The launcher discovers these services from
+Compose. A native service belongs in the built-in list of `docker/picsou`.
+
+Test a live session, an expired session, a failed request and a disconnect
+during import with synthetic fixtures. A supported refresh may rotate tokens
+during an import. A CAPTCHA or mobile approval belongs in the interactive
+flow. Never send an approval request as part of a scheduled check.
 
 #### Registering a connector for background sync
 

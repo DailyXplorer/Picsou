@@ -2,6 +2,7 @@ import { Suspense, useEffect, useMemo, useState, type ComponentType, type LazyEx
 import { useTranslation } from 'react-i18next'
 import { useLocation, useNavigate, useSearchParams } from 'react-router'
 import { Badge } from '@astryxdesign/core/Badge'
+import { Button } from '@astryxdesign/core/Button'
 import { Card } from '@astryxdesign/core/Card'
 import { Heading } from '@astryxdesign/core/Heading'
 import { List, ListItem } from '@astryxdesign/core/List'
@@ -198,6 +199,19 @@ function ConnectorPage({ entry }: { entry: SyncConnectorEntry }) {
   return (
     <div className="space-y-6">
       <PageHeader title={t(entry.labelKey)} back={{ to: '/sync' }} />
+      {entry.consentSearch && (
+        <Card padding={5} className="max-w-2xl">
+          <div className="flex flex-col items-start gap-3">
+            <Text type="supporting" color="secondary">{t('sync.banks.consentOption')}</Text>
+            <Button
+              label={t('sync.banks.searchConsent')}
+              variant="secondary"
+              size="sm"
+              onClick={() => navigate(`${connectorPath('banks')}&from=${entry.id}`)}
+            />
+          </div>
+        </Card>
+      )}
       {desktopUnavailable(entry.id) ? (
         // A bank the desktop app does not ship: say so instead of offering a login that cannot work.
         <Card padding={5}>

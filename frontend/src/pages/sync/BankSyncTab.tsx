@@ -12,6 +12,7 @@ import { SourceDisc } from '@/components/shared/AddAccountSourceList'
 import { ChooseAccounts } from '@/components/sync/ChooseAccounts'
 import { ConnectorErrorCard } from '@/components/sync/ConnectorDiagnostic'
 import { ConnectorWaiting } from '@/components/sync/ConnectorControls'
+import { CONNECTOR_CATALOG } from '@/features/sync/connector-catalog'
 import { InstitutionSearch } from '@/components/sync/InstitutionSearch'
 import { ReportConnectorIssueButton } from '@/components/sync/ReportConnectorIssueButton'
 import {
@@ -103,6 +104,9 @@ interface BankSyncTabProps {
 export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
   const { t } = useTranslation()
   const [searchParams] = useSearchParams()
+  // Accept a catalog id, never forward arbitrary URL text to the provider.
+  const source = searchParams.get('tab') === 'banks' ? searchParams.get('from') : null
+  const bankQuery = CONNECTOR_CATALOG.find((entry) => entry.id === source)?.consentSearch
   const location = useLocation()
   const navigate = useNavigate()
   const desktopMode = useAppStore((s) => s.desktopMode)
@@ -450,6 +454,8 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
             <Text type="supporting" color="secondary">{t('sync.banks.psd2ScopeNote')}</Text>
           </div>
           <InstitutionSearch
+            key={bankQuery}
+            initialQuery={bankQuery}
             layout="page"
             onConnect={handleInitiate}
             connecting={initiateMutation.isPending || authWindowOpen}

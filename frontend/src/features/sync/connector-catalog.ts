@@ -71,6 +71,8 @@ export interface ConnectorSearchable {
 }
 
 type ConnectorBase = {
+  /** A catalog search hint only. The bank and country still have to be chosen. */
+  consentSearch?: string
   id: SyncConnectorId
   syncCategory: SyncCategory
   labelKey: string
@@ -104,14 +106,14 @@ export const CONNECTOR_CATALOG: SyncConnectorEntry[] = [
   { id: 'visibility', syncCategory: 'yourAccounts', labelKey: 'sync.visibility.title', descKey: 'sync.visibility.description', icon: Eye, keywords: 'visibilite masquer afficher comptes' },
 
   { id: 'banks', syncCategory: 'banks', labelKey: 'sync.banks.title', descKey: 'addAccount.desc.banks', icon: EnableBankingLogo, keywords: 'enable banking psd2 open banking', addAccount: { key: 'banks' } },
-  { id: 'bnp', syncCategory: 'banks', labelKey: 'sync.bnp.title', descKey: 'addAccount.desc.bnp', icon: BnpParibasLogo, keywords: 'bnp paribas hello bank', addAccount: { key: 'bnp' } },
-  { id: 'bourso', syncCategory: 'banks', labelKey: 'sync.bourso.title', descKey: 'addAccount.desc.bourso', icon: BoursoBankLogo, keywords: 'boursobank boursorama', addAccount: { key: 'bourso' } },
-  { id: 'fortuneo', syncCategory: 'banks', labelKey: 'sync.fortuneo.title', descKey: 'addAccount.desc.fortuneo', icon: FortuneoLogo, keywords: 'fortuneo pea', addAccount: { key: 'fortuneo' } },
-  { id: 'lbp', syncCategory: 'banks', labelKey: 'sync.lbp.title', descKey: 'addAccount.desc.lbp', icon: LaBanquePostaleLogo, keywords: 'lbp la banque postale livret', addAccount: { key: 'lbp' } },
-  { id: 'caisse-epargne', syncCategory: 'banks', labelKey: 'sync.caisseEpargne.title', descKey: 'addAccount.desc.caisseEpargne', icon: CaisseEpargneLogo, keywords: 'caisse epargne', addAccount: { key: 'caisseEpargne' } },
-  { id: 'banque-populaire', syncCategory: 'banks', labelKey: 'sync.banquePopulaire.title', descKey: 'addAccount.desc.banquePopulaire', icon: BanquePopulaireLogo, keywords: 'banque populaire', addAccount: { key: 'banquePopulaire' } },
+  { id: 'bnp', syncCategory: 'banks', consentSearch: 'BNP', labelKey: 'sync.bnp.title', descKey: 'addAccount.desc.bnp', icon: BnpParibasLogo, keywords: 'bnp paribas hello bank', addAccount: { key: 'bnp' } },
+  { id: 'bourso', syncCategory: 'banks', consentSearch: 'Bourso', labelKey: 'sync.bourso.title', descKey: 'addAccount.desc.bourso', icon: BoursoBankLogo, keywords: 'boursobank boursorama', addAccount: { key: 'bourso' } },
+  { id: 'fortuneo', syncCategory: 'banks', consentSearch: 'Fortuneo', labelKey: 'sync.fortuneo.title', descKey: 'addAccount.desc.fortuneo', icon: FortuneoLogo, keywords: 'fortuneo pea', addAccount: { key: 'fortuneo' } },
+  { id: 'lbp', syncCategory: 'banks', consentSearch: 'Banque Postale', labelKey: 'sync.lbp.title', descKey: 'addAccount.desc.lbp', icon: LaBanquePostaleLogo, keywords: 'lbp la banque postale livret', addAccount: { key: 'lbp' } },
+  { id: 'caisse-epargne', syncCategory: 'banks', consentSearch: 'Caisse d’Épargne', labelKey: 'sync.caisseEpargne.title', descKey: 'addAccount.desc.caisseEpargne', icon: CaisseEpargneLogo, keywords: 'caisse epargne', addAccount: { key: 'caisseEpargne' } },
+  { id: 'banque-populaire', syncCategory: 'banks', consentSearch: 'Banque Populaire', labelKey: 'sync.banquePopulaire.title', descKey: 'addAccount.desc.banquePopulaire', icon: BanquePopulaireLogo, keywords: 'banque populaire', addAccount: { key: 'banquePopulaire' } },
   { id: 'cic', syncCategory: 'banks', labelKey: 'sync.cic.title', icon: CicLogo, keywords: 'cic credit mutuel' },
-  { id: 'revolut', syncCategory: 'banks', labelKey: 'sync.revolut.title', descKey: 'addAccount.desc.revolut', icon: RevolutLogo, keywords: 'revolut neobanque', addAccount: { key: 'revolut' } },
+  { id: 'revolut', syncCategory: 'banks', consentSearch: 'Revolut', labelKey: 'sync.revolut.title', descKey: 'addAccount.desc.revolut', icon: RevolutLogo, keywords: 'revolut neobanque', addAccount: { key: 'revolut' } },
   { id: 'amex', syncCategory: 'banks', labelKey: 'sync.amex.title', descKey: 'addAccount.desc.amex', icon: AmexLogo, keywords: 'amex american express carte', addAccount: { key: 'amex' } },
   { id: 'wise', syncCategory: 'banks', labelKey: 'sync.wise.title', descKey: 'addAccount.desc.wise', icon: WiseLogo, keywords: 'wise jars transferwise', addAccount: { key: 'wise' } },
   { id: 'simplefin', syncCategory: 'banks', labelKey: 'sync.simplefin.title', descKey: 'addAccount.desc.simplefin', icon: SimplefinLogo, keywords: 'simplefin us', addAccount: { key: 'simplefin' } },

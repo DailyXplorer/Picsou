@@ -33,6 +33,8 @@ vi.mock('react-i18next', () => ({
   }),
 }))
 
+vi.mock('./BnpTab', () => ({ BnpTab: () => <div>bnp-panel</div> }))
+vi.mock('./RevolutTab', () => ({ RevolutTab: () => <div>revolut-panel</div> }))
 vi.mock('./LouveTab', () => ({ LouveTab: () => <div>louve-panel</div> }))
 vi.mock('./BankSyncTab', () => ({ BankSyncTab: () => <div>banks-panel</div> }))
 vi.mock('./IbkrTab', () => {
@@ -117,6 +119,13 @@ describe('SyncPage connection list', () => {
     renderAt('/sync?tab=gone')
     expect(title()).toHaveTextContent('Connections')
   })
+})
+
+it.each(['bnp', 'revolut'])('offers bank consent alongside the direct %s connection', async (id) => {
+  renderAt(`/sync?tab=${id}`)
+  expect(await screen.findByText(`${id}-panel`)).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'sync.banks.searchConsent' }))
+  expect(await screen.findByText('banks-panel')).toBeInTheDocument()
 })
 
 describe('SyncPage connector search', () => {
