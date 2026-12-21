@@ -42,34 +42,6 @@ jobs:
       - name: Build Picsou Alpha
         working-directory: desktop/src-tauri
         run: npx --yes @tauri-apps/cli@2.12.4 build --bundles app --config alpha.conf.json
-      - name: Verify the bundle and the isolated first start
-        run: |
-          set -eu
-          cd desktop/src-tauri/target/release/bundle/macos
-          app="$PWD/Picsou Alpha.app"
-          data="$HOME/Library/Application Support/com.picsou.desktop.alpha"
-          stable="$HOME/Library/Application Support/com.picsou.desktop"
-          test ! -e "$stable"
-          test ! -e "$data"
-          codesign --verify --strict --verbose=2 "$app"
-          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.picsou.desktop.alpha
-          lipo -verify_arch arm64 "$app/Contents/MacOS/picsou-desktop"
-          open -n "$app"
-          for i in $(seq 1 90); do
-            if test -s "$data/desktop-port"; then
-              port=$(cat "$data/desktop-port")
-              if curl --max-time 3 -fs "http://127.0.0.1:$port/actuator/health/readiness" > /dev/null; then break; fi
-            fi
-            sleep 2
-          done
-          test -f "$data/picsou.db"
-          test ! -e "$stable"
-          test "$(cat "$data/app-version")" = "$VITE_APP_VERSION"
-          curl -fs "http://127.0.0.1:$port/api/setup/status" | jq -e '.needsSetup == true'
-          curl -fs "http://127.0.0.1:$port/actuator/info" | jq -e '(.app.desktop | tostring) == "true"'
-          curl -fs "http://127.0.0.1:$port/" > "$RUNNER_TEMP/index.html"
-          grep -q '<div id="root"' "$RUNNER_TEMP/index.html"
-          pkill -TERM -f "$app/Contents/MacOS/picsou-desktop" || true
       - name: Package the signed app
         run: |
           cd desktop/src-tauri/target/release/bundle/macos
@@ -86,6 +58,34 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+      - name: Verify the bundle and the isolated first start
+        run: |
+          set -eux
+          cd desktop/src-tauri/target/release/bundle/macos
+          app="$PWD/Picsou Alpha.app"
+          data="$HOME/Library/Application Support/com.picsou.desktop.alpha"
+          stable="$HOME/Library/Application Support/com.picsou.desktop"
+          test ! -e "$stable"
+          test ! -e "$data"
+          codesign --verify --strict --verbose=2 "$app"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.picsou.desktop.alpha
+          test "$(lipo -archs "$app/Contents/MacOS/picsou-desktop")" = arm64
+          open -n "$app"
+          for i in $(seq 1 90); do
+            if test -s "$data/desktop-port"; then
+              port=$(cat "$data/desktop-port")
+              if curl --max-time 3 -fs "http://127.0.0.1:$port/actuator/health/readiness" > /dev/null; then break; fi
+            fi
+            sleep 2
+          done
+          test -f "$data/picsou.db"
+          test ! -e "$stable"
+          test "$(cat "$data/app-version")" = "$VITE_APP_VERSION"
+          curl -fs "http://127.0.0.1:$port/api/setup/status" | jq -e '.needsSetup == true'
+          curl -fs "http://127.0.0.1:$port/actuator/info" | jq -e '(.app.desktop | tostring) == "true"'
+          curl -fs "http://127.0.0.1:$port/" > "$RUNNER_TEMP/index.html"
+          grep -q '<div id="root"' "$RUNNER_TEMP/index.html"
+          pkill -TERM -f "$app/Contents/MacOS/picsou-desktop" || true
       - name: Exercise the native shell tests
         working-directory: desktop/src-tauri
         run: cargo test --release --locked --bin picsou-desktop
