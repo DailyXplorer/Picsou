@@ -54,7 +54,7 @@ if [[ -f $state ]]; then
     # their isolation or leave a second copy of a connector running.
     previous=$(sed -n 's/^PICSOU_BROWSER_MODE=//p' "$state")
     previous=${previous:-dedicated}
-    if [[ $action == up && $mode != "$previous" && -n ${PICSOU_BROWSER_MODE:-} ]]; then
+    if [[ ($action == up || $action == add) && $mode != "$previous" && -n ${PICSOU_BROWSER_MODE:-} ]]; then
         existing=$(compose --profile '*' ps -aq)
         [[ -z $existing ]] || fail "Run ./docker/picsou stop before changing the browser mode."
     else
@@ -62,12 +62,17 @@ if [[ -f $state ]]; then
     fi
 fi
 case "$mode" in
-    shared)
+    shared|alpha)
         files+=(-f compose.browser.yml)
-        shared=$(sed -n 's/_AUTH_URL=.*//p' browser.env | tr '[:upper:]_' '[:lower:]-')
+        routes=(browser.env)
+        if [[ $mode == alpha ]]; then
+            files+=(-f compose.alpha.yml)
+            routes+=(firefox.env)
+        fi
+        shared=$(sed -n 's/_AUTH_URL=.*//p' "${routes[@]}" | tr '[:upper:]_' '[:lower:]-')
         ;;
     dedicated) ;;
-    *) fail "PICSOU_BROWSER_MODE must be shared or dedicated." ;;
+    *) fail "PICSOU_BROWSER_MODE must be shared, dedicated or alpha." ;;
 esac
 is_shared() { grep -Fxq -- "$1" <<< "$shared"; }
 if [[ $action == stop ]]; then
@@ -120,6 +125,7 @@ for bank in "${banks[@]}"; do
     if is_shared "$bank"; then
         PICSOU_BROWSER_BANKS=${PICSOU_BROWSER_BANKS:+$PICSOU_BROWSER_BANKS,}$bank
     else
+        [[ $mode != alpha ]] || fail "No alpha adapter for $bank. Refusing to start a separate service."
         COMPOSE_PROFILES=${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}$bank
     fi
 done
@@ -127,6 +133,10 @@ if [[ -n $PICSOU_BROWSER_BANKS ]]; then
     COMPOSE_PROFILES=${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}browser
 fi
 export COMPOSE_PROFILES PICSOU_BROWSER_BANKS
+if [[ $mode == alpha && -n $PICSOU_BROWSER_BANKS && $action != remove ]]; then
+    docker image inspect "${PICSOU_ALPHA_IMAGE:-picsou-local:alpha}" >/dev/null 2>&1 ||
+        fail "Build the local alpha service first with ./docker/build-alpha."
+fi
 
 # Removing a bank from a stopped installation must not start any container.
 if $removed_shared; then

@@ -1,0 +1,46 @@
+# Local experiment only. Build the unchanged per-engine images first with
+# docker/build-alpha. The AMEX image supplies Mozilla Firefox and its policies.
+ARG CHROMIUM_IMAGE=picsou-local:alpha-chromium
+ARG AMEX_IMAGE=picsou-local:alpha-amex
+ARG CAMOUFOX_IMAGE=ghcr.io/cloeille/picsou-finance/sidecar-camoufox:latest
+FROM ${CHROMIUM_IMAGE} AS chromium
+FROM ${CAMOUFOX_IMAGE} AS camoufox
+FROM ${AMEX_IMAGE}
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        xvfb xauth x11-utils libatomic1 libasound2 libgbm1 libxkbcommon0 libgl1 \
+        libgtk-3-0 libdbus-glib-1-2 libcups2 libnss3 libxss1 libxtst6 libegl1 openssl \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir /app/amex && mv /app/*.py /app/amex/ \
+    && python -m venv --without-pip /opt/fox \
+    && rmdir /data/profiles && chown root:root /data \
+    && groupadd -g 8010 revoauth && useradd -M -u 999 -g 8010 -s /usr/sbin/nologin revoauth \
+    && install -d -m 0700 -o 999 -g 8010 /data/revolut-profiles \
+    && install -d -m 0700 -o 8013 -g 8013 /profiles/amex \
+    && for uid in 8013 8017 8018 8019; do \
+         useradd -M -u "$uid" -s /usr/sbin/nologin "browser$uid"; \
+       done
+
+# Chromium and Camoufox need incompatible Playwright versions. Keep the
+# original driver beside each engine, including its matching Node binary.
+COPY --from=camoufox /opt/camoufox-cache /opt/camoufox-cache
+COPY --from=camoufox /usr/local/lib/python3.12/site-packages /opt/fox/lib/python3.12/site-packages/
+COPY --from=chromium /opt/playwright-browsers /opt/playwright-browsers
+COPY --from=chromium /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages/
+COPY --from=chromium /app /app
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
+    AMEX_PROFILES_DIR=/profiles/amex REVOLUT_PROFILES_DIR=/data/revolut-profiles
+
+COPY docker/firefox.env /app/
+COPY services/bnp-auth/main.py services/bnp-auth/bank.py services/bnp-auth/parsers.py /app/bnp/
+COPY services/revolut-auth/main.py services/revolut-auth/captcha.py /app/revolut/
+COPY services/bricks-auth/main.py services/bricks-auth/portfolio_parser.py /app/bricks/
+COPY services/premiere-brique-auth/main.py services/premiere-brique-auth/export_parser.py services/premiere-brique-auth/xlsx.py /app/premiere-brique/
+COPY --chmod=0755 docker/private-display /opt/display/Xvfb
+RUN ln -s Xvfb /opt/display/Xvnc
+ENV PATH="/opt/display:${PATH}"
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
+    CMD ["python", "-I", "/app/browser.py", "health"]
+CMD ["python", "-I", "/app/browser.py"]

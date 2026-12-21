@@ -293,6 +293,45 @@ docker build -f docker/Dockerfile.browser -t "$PICSOU_BROWSER_IMAGE" .
 ./docker/picsou add caisse-epargne banque-populaire
 ```
 
+#### Two-container alpha
+
+The local alpha runs six built-in adapters in the Rust app and up to thirteen
+browser adapters in a single optional service. It adds BNP, Revolut, Bricks,
+La Première Brique and American Express to the eight Chromium banks. It
+refuses any selection that would start a third container. Each bank keeps
+its own login, approval, session and import rules. Use this mode for testing
+with synthetic data. It has no published release image.
+
+On a fresh checkout with Docker BuildKit, run the following from the repository root.
+
+```bash
+./docker/build-alpha
+PICSOU_BROWSER_MODE=alpha ./docker/picsou add bnp revolut amex amundi
+./docker/picsou list
+./docker/picsou remove amex
+```
+
+The first command builds the service locally. It downloads the three browser
+and Python base images and needs substantial disk space. Set `PICSOU_ALPHA_BASE_TAG`
+to select the same published tag for all three. Rerun the build after changing
+the checkout. Only selected banks start workers. With no optional bank enabled,
+only the app runs.
+
+To try the alpha on an existing **test** installation, stop it first and run
+`PICSOU_BROWSER_MODE=alpha ./docker/picsou up`. The app database and saved
+selection stay in the same project. The alpha has its own `alpha-revolut` and
+`alpha-amex` volumes for trusted browser profiles. They start empty, so either
+bank may require a new validation. Treat both volumes as sensitive data.
+To leave the alpha, stop the project and run
+`PICSOU_BROWSER_MODE=shared ./docker/picsou up` or restore `dedicated`.
+The original browser volumes remain intact.
+
+The service shares a network namespace, a 4 GiB memory limit and one restart
+cycle. A change to the selected banks or a worker failure interrupts ongoing
+logins across this group. Use dedicated containers for separate failure
+boundaries. The [architecture note](../decisions/2026-12-21-single-container.md)
+describes the display and profile isolation.
+
 #### App image
 
 For a local build, use a separate image tag and keep the exported variable for

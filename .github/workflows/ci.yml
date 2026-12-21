@@ -70,7 +70,9 @@ jobs:
             sidecar: [*workflows, 'services/base/**', 'services/*-auth/**']
             compose-sidecar-build: [*workflows, 'services/**', 'docker/docker-compose.yml', 'docker/compose.sqlite.yml',
                                     'docker/picsou', 'docker/compose.browser.yml', 'docker/Dockerfile.browser',
-                                    'docker/browser.*', 'docker/tests/browser_probe.py', 'docker/tests/test_deploy_single.py']
+                                    'docker/browser.*', 'docker/tests/browser_probe.py', 'docker/tests/test_deploy_single.py',
+                                    'docker/build-alpha', 'docker/Dockerfile.alpha', 'docker/compose.alpha.yml',
+                                    'docker/private-display', 'docker/firefox.env', 'docker/tests/test_alpha.py']
             # The shell links the backend: Linux verifies that on every backend PR, while
             # Windows and macOS run on PRs only when desktop, its Python/Playwright pins or
             # the shared sidecar libraries bundled on desktop change (and on every push to main).
@@ -142,7 +144,7 @@ jobs:
         with: {python-version: '3.12'}
       - name: Check and lint the deployment shell script
         if: matrix.task == 'unit'
-        run: bash -n docker/deploy.sh && bash -n docker/picsou && shellcheck -x docker/deploy.sh docker/picsou
+        run: bash -n docker/deploy.sh && bash -n docker/picsou && shellcheck -x docker/deploy.sh docker/picsou docker/build-alpha
       - name: Test preflight ordering, failure isolation, and API readiness
         if: matrix.task == 'unit'
         run: python3 -m pip install pytest && python3 -m pytest docker/tests/test_deploy.py -v
@@ -750,6 +752,15 @@ jobs:
           docker build --builder default -f docker/Dockerfile.browser -t picsou-browser:test .
           python3 -m pip install pytest
           python3 -m pytest -q docker/tests/test_deploy_single.py::test_shared_browser_only_serves_the_selected_connectors
+      - name: Exercise all optional connectors in the local alpha
+        env:
+          PICSOU_CHROMIUM_BASE: picsou-sidecar-chromium
+          PICSOU_CAMOUFOX_BASE: picsou-sidecar-camoufox
+          PICSOU_PYTHON_BASE: picsou-sidecar-python
+          PICSOU_ALPHA_TEST_IMAGE: picsou-local:alpha
+        run: |
+          ./docker/build-alpha
+          python3 -m pytest -q docker/tests/test_alpha.py
       - name: Tear down without a profile
         run: docker compose -f docker/docker-compose.yml down --volumes --remove-orphans
 

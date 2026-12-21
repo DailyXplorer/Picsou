@@ -1,0 +1,25 @@
+#!/usr/local/bin/python -I
+"""Give each X server a private authority file before it opens a socket."""
+import os
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+
+
+binary = Path(sys.argv[0]).name
+display = sys.argv[1]
+if binary not in ("Xvfb", "Xvnc") or not display.startswith(":") or not display[1:].isdigit():
+    raise SystemExit("Invalid display")
+
+# X clients look here by default, including Firefox with its scrubbed env.
+# Never put the cookie in the command line, logs or a shared temp file.
+auth = Path.home() / ".Xauthority"
+auth.touch(mode=0o600, exist_ok=True)
+subprocess.run(
+    ["xauth", "-f", str(auth), "-q"], check=True, text=True,
+    input=f"add {display} MIT-MAGIC-COOKIE-1 {secrets.token_hex(16)}\n",
+)
+if auth.stat().st_size == 0:
+    raise SystemExit("Missing display authority")
+os.execv(f"/usr/bin/{binary}", [binary, *sys.argv[1:], "-auth", str(auth)])

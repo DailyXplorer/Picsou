@@ -29,7 +29,29 @@ including inactive ports. A worker only inherits its own socket.
 The supervisor runs as root with SETUID, SETGID and KILL to assign identities
 and stop the workers. It has no HTTP API. The workers have no effective Linux
 capabilities. The container has a read-only filesystem and a temporary directory
-per worker. Keep Firefox, interactive displays and persistent profiles separate.
+per worker. The default launcher keeps Firefox in dedicated containers.
+
+### Opt-in alpha
+
+The experimental `alpha` mode groups all thirteen browser adapters in that
+service. It uses the two route files both to configure the Rust clients and
+to select the worker runtime. A bank with no matching entry fails selection.
+All browser modules keep their existing API. The launcher leaves the native
+Rust connectors and consent flows unchanged.
+
+Chromium and Camoufox use different Playwright drivers. The image keeps
+Camoufox in its own Python environment. Each Camoufox worker has a separate
+Xvfb process with X11 authorization. The private authority file lives in
+the worker's mode-0700 home. Display numbers stay outside the AMEX range.
+AMEX uses its existing Firefox policies, a private Xvnc socket and an
+authorized X display for each login. A lost Xvfb stops the corresponding
+worker so Docker can restart the group.
+
+Revolut retains UID 999 and its profile path. AMEX has a separate profile
+directory and identity. The alpha uses new named volumes to avoid changing
+existing profile ownership. This may cost one more device approval. Shared
+workers still use one sidecar API key and a common kernel and network namespace.
+Separate containers remain the default for the interactive Firefox flows.
 
 A direct bank can declare a search term in the connector catalog. The consent
 flow uses the selected country and institution from Enable Banking. The member

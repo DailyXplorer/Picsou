@@ -1,0 +1,20 @@
+# Explicit opt-in. The alpha has separate Firefox volumes so it can be
+# removed without rewriting any existing profile or its ownership.
+services:
+  app:
+    env_file:
+      - firefox.env
+  browser:
+    image: ${PICSOU_ALPHA_IMAGE:-picsou-local:alpha}
+    pull_policy: never
+    mem_limit: 4g
+    shm_size: 512m
+    env_file:
+      - firefox.env
+    volumes:
+      - alpha-amex:/profiles/amex
+      - alpha-revolut:/data
+
+volumes:
+  alpha-amex:
+  alpha-revolut:

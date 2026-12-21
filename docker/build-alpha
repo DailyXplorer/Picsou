@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Only tag the finished image for the launcher after all three builds succeed.
+# The default builder can resolve the two locally built intermediate images.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+registry=ghcr.io/cloeille/picsou-finance
+tag=${PICSOU_ALPHA_BASE_TAG:-latest}
+image=${PICSOU_ALPHA_IMAGE:-picsou-local:alpha}
+chromium="${image}-chromium"
+amex="${image}-amex"
+
+docker build --builder default --build-arg "SIDECAR_BASE=${PICSOU_CHROMIUM_BASE:-$registry/sidecar-chromium:$tag}" \
+    -t "$chromium" -f docker/Dockerfile.browser .
+docker build --builder default --build-arg "SIDECAR_BASE=${PICSOU_PYTHON_BASE:-$registry/sidecar-python:$tag}" \
+    -t "$amex" services/amex-auth
+docker build --builder default --build-arg "CHROMIUM_IMAGE=$chromium" --build-arg "AMEX_IMAGE=$amex" \
+    --build-arg "CAMOUFOX_IMAGE=${PICSOU_CAMOUFOX_BASE:-$registry/sidecar-camoufox:$tag}" \
+    -t "$image" -f docker/Dockerfile.alpha .

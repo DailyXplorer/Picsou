@@ -54,15 +54,26 @@ def check_workers(selected):
         workers[cmd[4].decode()] = uid
     assert set(workers) == selected
 
-    for line in Path("/app/browser.env").read_text().splitlines():
+    lines = Path("/app/browser.env").read_text().splitlines()
+    extra = Path("/app/firefox.env")
+    if extra.exists():
+        lines += extra.read_text().splitlines()
+    for line in lines:
         name, port = line.split("_AUTH_URL=http://browser:")
         bank = name.lower().replace("_", "-")
         if bank not in selected:
             with socket.socket() as sock:
                 assert sock.connect_ex(("127.0.0.1", int(port))) == errno.ECONNREFUSED
             continue
-        assert workers[bank] == int(port)
+        assert workers[bank] == (999 if bank == "revolut" else int(port))
         conn = HTTPConnection("browser", int(port), timeout=3)
+        conn.request("GET", "/health")
+        base = "chromium"
+        if bank in ("revolut", "bricks", "premiere-brique", "bnp"):
+            base = "camoufox"
+        elif bank == "amex":
+            base = "python"
+        assert json.load(conn.getresponse())["base"] == f"sidecar-{base}"
         conn.request("GET", "/openapi.json")
         response = conn.getresponse()
         assert response.status == 401
@@ -70,7 +81,8 @@ def check_workers(selected):
         headers = {"X-Picsou-Sidecar-Key": os.environ["APP_SIDECAR_API_KEY"]}
         conn.request("GET", "/openapi.json", headers=headers)
         spec = json.load(conn.getresponse())
-        assert "/initiate" in spec["paths"]
+        route = {"amex": "/remote/start", "revolut": "/sync"}.get(bank, "/initiate")
+        assert route in spec["paths"]
         if bank in ("banque-populaire", "caisse-epargne"):
             fields = spec["components"]["schemas"]["InitiateRequest"]["properties"]
             assert ("region" in fields) == (bank == "banque-populaire")
