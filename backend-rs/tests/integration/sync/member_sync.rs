@@ -100,12 +100,13 @@ impl RecordingSidecars {
 
 #[async_trait]
 impl SidecarSources for RecordingSidecars {
-    async fn resync_reporting(
+    async fn resync_connector(
         &self,
         _state: &AppState,
-        source: &'static str,
+        connector: member_sync::Connector,
         _member_id: i64,
     ) -> SourceSyncResult {
+        let source = connector.id();
         self.calls.lock().unwrap().push(source);
         if self.panic_on == Some(source) {
             panic!("connector-secret-token-123");

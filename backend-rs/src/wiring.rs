@@ -60,7 +60,7 @@ use crate::sync::louve::scpi::{
     DistributionFrequency as LouveDistFreq, Outcome as LouveScpiOutcome, ScpiFunds as LouveScpi,
     SyncedFund as LouveSyncedFund, UnsupportedFund as LouveUnsupportedFund,
 };
-use crate::sync::member_sync::SidecarSources;
+use crate::sync::member_sync::{Connector, SidecarSources};
 use crate::sync::simplefin::AccountResponses as SimplefinAccountResponses;
 use crate::sync::wallets::WalletPrices;
 use crate::sync::wise::AccountView as WiseAccountView;
@@ -1396,58 +1396,66 @@ struct ConnectorSidecars;
 
 #[async_trait]
 impl SidecarSources for ConnectorSidecars {
-    async fn resync_reporting(
+    async fn resync_connector(
         &self,
         state: &AppState,
-        source: &'static str,
+        connector: Connector,
         member_id: i64,
     ) -> SourceSyncResult {
         use crate::connectors;
         use SidecarBank as Bank;
-        match Bank::from_source(source) {
-            Some(Bank::Amex) => connectors::amex::resync_reporting(state, member_id).await,
-            Some(Bank::Amundi) => connectors::amundi::resync_reporting(state, member_id).await,
-            Some(Bank::Bnp) => connectors::bnp::resync_reporting(state, member_id).await,
-            Some(Bank::BourseDirect) => {
+        match connector {
+            Connector::Bank(Bank::Amex) => {
+                connectors::amex::resync_reporting(state, member_id).await
+            }
+            Connector::Bank(Bank::Amundi) => {
+                connectors::amundi::resync_reporting(state, member_id).await
+            }
+            Connector::Bank(Bank::Bnp) => connectors::bnp::resync_reporting(state, member_id).await,
+            Connector::Bank(Bank::BourseDirect) => {
                 connectors::bourse_direct::resync_reporting(state, member_id).await
             }
-            Some(Bank::Bourso) => connectors::bourso::resync_reporting(state, member_id).await,
-            Some(Bank::Bricks) => connectors::bricks::resync_reporting(state, member_id).await,
-            Some(Bank::Lbp) => connectors::lbp::resync_reporting(state, member_id).await,
-            Some(Bank::Cic) => connectors::cic::resync_reporting(state, member_id).await,
-            Some(Bank::Cmes) => connectors::cmes::resync_reporting(state, member_id).await,
-            Some(Bank::Corum) => connectors::corum::resync_reporting(state, member_id).await,
-            Some(Bank::Fortuneo) => connectors::fortuneo::resync_reporting(state, member_id).await,
-            Some(Bank::Natixis) => connectors::natixis::resync_reporting(state, member_id).await,
-            Some(Bank::PremiereBrique) => {
+            Connector::Bank(Bank::Bourso) => {
+                connectors::bourso::resync_reporting(state, member_id).await
+            }
+            Connector::Bank(Bank::Bricks) => {
+                connectors::bricks::resync_reporting(state, member_id).await
+            }
+            Connector::Bank(Bank::Lbp) => connectors::lbp::resync_reporting(state, member_id).await,
+            Connector::Bank(Bank::Cic) => connectors::cic::resync_reporting(state, member_id).await,
+            Connector::Bank(Bank::Cmes) => {
+                connectors::cmes::resync_reporting(state, member_id).await
+            }
+            Connector::Bank(Bank::Corum) => {
+                connectors::corum::resync_reporting(state, member_id).await
+            }
+            Connector::Bank(Bank::Fortuneo) => {
+                connectors::fortuneo::resync_reporting(state, member_id).await
+            }
+            Connector::Bank(Bank::Natixis) => {
+                connectors::natixis::resync_reporting(state, member_id).await
+            }
+            Connector::Bank(Bank::PremiereBrique) => {
                 connectors::premiere_brique::resync_reporting(state, member_id).await
             }
-            Some(Bank::Sofidy) => connectors::sofidy::resync_reporting(state, member_id).await,
-            Some(Bank::TradeRepublic) => {
+            Connector::Bank(Bank::Sofidy) => {
+                connectors::sofidy::resync_reporting(state, member_id).await
+            }
+            Connector::Bank(Bank::TradeRepublic) => {
                 connectors::trade_republic::resync_reporting(state, member_id).await
             }
-            Some(Bank::BanquePopulaire) => {
+            Connector::Bank(Bank::BanquePopulaire) => {
                 connectors::banque_populaire::BANK
                     .resync_reporting(state, member_id)
                     .await
             }
-            Some(Bank::CaisseEpargne) => {
+            Connector::Bank(Bank::CaisseEpargne) => {
                 connectors::caisse_epargne::BANK
                     .resync_reporting(state, member_id)
                     .await
             }
-            None if source == "revolut" => {
-                connectors::revolut::resync_reporting(state, member_id).await
-            }
-            None if source == "degiro" => {
-                connectors::degiro::resync_reporting(state, member_id).await
-            }
-            // A missing dispatch must never look like a member who has no account.
-            None => SourceSyncResult {
-                source: source.to_owned(),
-                status: crate::ledger::sidecar::SyncStatus::Failed,
-                message: "Unknown sync source".to_owned(),
-            },
+            Connector::Revolut => connectors::revolut::resync_reporting(state, member_id).await,
+            Connector::Degiro => connectors::degiro::resync_reporting(state, member_id).await,
         }
     }
 }

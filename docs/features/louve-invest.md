@@ -100,6 +100,8 @@ longer listed is `MISSING_AT_PROVIDER` and left untouched, as CORUM does.
   Louve after commit (best effort; a rolled-back account deletion keeps row and grant). Any token
   set the row still decrypts is revoked, whatever its status.
 - Statuses: `PENDING`, `CONNECTED`, `ERROR` (retried next time), `REAUTH_REQUIRED`.
+- Picsou's `get_sync_status` tool reads only the stored status and last successful
+  import time for a grant. A pending first consent appears as `NOT_CONNECTED`.
 - Start and callback share a per-IP bucket of 10 calls per 15 minutes (`louveAuthBuckets`).
 - Daily 08:00 run, source `louve`: no tokens is `SKIPPED_NOT_CONNECTED`; `REAUTH_REQUIRED` is
   `NEEDS_REAUTH` without calling Louve; otherwise `SYNCED`, `NEEDS_REAUTH` or `FAILED`.

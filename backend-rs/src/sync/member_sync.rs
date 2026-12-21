@@ -1,6 +1,10 @@
-//! MemberSyncService: the per-member "sync everything" entry points that the scheduler, the
-//! startup sync and the MCP sync tool run (track T8 schedules them). One source never stops the
-//! others: each source always yields a result.
+//! One ordered import per member for the scheduler, startup and MCP. A failed
+//! source yields its own result so the remaining imports can still run.
+
+mod plan;
+
+pub use plan::{CANONICAL_ORDER, Connector};
+pub(crate) use plan::{PLAN, Scope, Source};
 
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
@@ -11,52 +15,38 @@ use futures::FutureExt;
 use super::{enable_banking, exchanges, finary, ibkr, louve, simplefin, wallets, wise, yomoni};
 use crate::AppState;
 use crate::ledger::reconstruct;
-use crate::ledger::sidecar::{SidecarBank, SourceSyncResult, SyncStatus};
+use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
 use crate::ledger::transfers;
-
-/// The order every run follows. Revolut owns the IBAN row before Enable Banking: the Enable
-/// Banking fallback matches by IBAN and only refreshes balance and uid.
-pub const CANONICAL_ORDER: &[&str] = &[
-    "revolut",
-    "enable-banking",
-    "enable-banking-retry",
-    SidecarBank::TradeRepublic.source(),
-    SidecarBank::Bourso.source(),
-    SidecarBank::BourseDirect.source(),
-    SidecarBank::Amundi.source(),
-    SidecarBank::Fortuneo.source(),
-    SidecarBank::Amex.source(),
-    "ibkr",
-    simplefin::SOURCE,
-    wise::SOURCE,
-    yomoni::SOURCE,
-    "crypto-exchanges",
-    "wallets",
-    "finary",
-    "degiro",
-    SidecarBank::Cmes.source(),
-    SidecarBank::Cic.source(),
-    SidecarBank::Corum.source(),
-    SidecarBank::Natixis.source(),
-    SidecarBank::CaisseEpargne.source(),
-    SidecarBank::BanquePopulaire.source(),
-    SidecarBank::Lbp.source(),
-    SidecarBank::Bnp.source(),
-    SidecarBank::Bricks.source(),
-    SidecarBank::PremiereBrique.source(),
-    SidecarBank::Sofidy.source(),
-    "louve",
-];
 
 /// Each connector decides whether the saved session can run without user input.
 #[async_trait]
 pub trait SidecarSources: Send + Sync {
-    async fn resync_reporting(
+    async fn resync_connector(
         &self,
         state: &AppState,
-        source: &'static str,
+        connector: Connector,
         member_id: i64,
     ) -> SourceSyncResult;
+}
+
+impl dyn SidecarSources {
+    /// Resolve a single named request at the boundary. An unknown source never
+    /// means the member is disconnected.
+    pub async fn resync_reporting(
+        &self,
+        state: &AppState,
+        id: &str,
+        member_id: i64,
+    ) -> SourceSyncResult {
+        let connector = PLAN.iter().find_map(|&(source, _)| match source {
+            Source::Direct(connector) if connector.id() == id => Some(connector),
+            _ => None,
+        });
+        match connector {
+            Some(connector) => self.resync_connector(state, connector, member_id).await,
+            None => result(id, SyncStatus::Failed, "Unknown sync source"),
+        }
+    }
 }
 
 /// What every sidecar service reports for a member without a session.
@@ -64,30 +54,56 @@ pub struct NoSidecarSessions;
 
 #[async_trait]
 impl SidecarSources for NoSidecarSessions {
-    async fn resync_reporting(
+    async fn resync_connector(
         &self,
         _state: &AppState,
-        source: &'static str,
+        connector: Connector,
         _member_id: i64,
     ) -> SourceSyncResult {
-        result(source, SyncStatus::SkippedNotConnected, "No active session")
+        result(
+            connector.id(),
+            SyncStatus::SkippedNotConnected,
+            "No active session",
+        )
     }
 }
 
 /// Scheduled and full member syncs share the same sources and post-import work.
 pub async fn resync_scheduled(state: &AppState, member_id: i64) -> Vec<SourceSyncResult> {
-    resync_for_user(state, member_id, None).await
+    resync_scope(state, member_id, Scope::Full).await
 }
 
-/// resyncForUser: every source, or only those in `sources`, in the canonical order.
+pub(crate) async fn resync_scope(
+    state: &AppState,
+    member_id: i64,
+    scope: Scope,
+) -> Vec<SourceSyncResult> {
+    run_plan(state, member_id, |_, group| {
+        scope == Scope::Full || scope == group
+    })
+    .await
+}
+
+/// Explicit picks follow the same order, ignoring unknown ids.
 pub async fn resync_for_user(
     state: &AppState,
     member_id: i64,
     sources: Option<&HashSet<String>>,
 ) -> Vec<SourceSyncResult> {
+    run_plan(state, member_id, |source, _| {
+        sources.is_none_or(|s| s.contains(source.id()))
+    })
+    .await
+}
+
+async fn run_plan(
+    state: &AppState,
+    member_id: i64,
+    includes: impl Fn(Source, Scope) -> bool,
+) -> Vec<SourceSyncResult> {
     let mut results = Vec::new();
-    for &source in CANONICAL_ORDER {
-        if sources.is_none_or(|s| s.contains(source)) {
+    for &(source, group) in PLAN {
+        if includes(source, group) {
             results.push(execute_source(state, source, member_id).await);
         }
     }
@@ -115,50 +131,49 @@ async fn after_import(state: &AppState, member_id: i64, results: &[SourceSyncRes
     }
 }
 
-async fn execute_source(
-    state: &AppState,
-    source: &'static str,
-    member_id: i64,
-) -> SourceSyncResult {
+async fn execute_source(state: &AppState, source: Source, member_id: i64) -> SourceSyncResult {
     let run = AssertUnwindSafe(run_source(state, source, member_id)).catch_unwind();
     match run.await {
         Ok(result) => result,
         Err(_) => {
+            let source = source.id();
             tracing::error!("{source} sync failed unexpectedly for member {member_id}");
             result(source, SyncStatus::Failed, "Unexpected sync error")
         }
     }
 }
 
-async fn run_source(state: &AppState, source: &'static str, member_id: i64) -> SourceSyncResult {
+async fn run_source(state: &AppState, source: Source, member_id: i64) -> SourceSyncResult {
     match source {
-        "enable-banking" => enable_banking::resync_all_reporting(state, member_id).await,
-        "enable-banking-retry" => enable_banking::retry_failed_reporting(state, member_id).await,
-        "ibkr" => ibkr::resync_reporting(state, member_id).await,
-        simplefin::SOURCE => simplefin::resync_reporting(state, member_id).await,
-        wise::SOURCE => wise::resync_reporting(state, member_id).await,
-        yomoni::SOURCE => yomoni::resync_reporting(state, member_id).await,
-        "crypto-exchanges" => exchanges::resync_all_reporting(state, member_id).await,
-        "wallets" => match wallets::resync_all(state, member_id).await {
+        Source::EnableBanking => enable_banking::resync_all_reporting(state, member_id).await,
+        Source::EnableBankingRetry => {
+            enable_banking::retry_failed_reporting(state, member_id).await
+        }
+        Source::Ibkr => ibkr::resync_reporting(state, member_id).await,
+        Source::SimpleFin => simplefin::resync_reporting(state, member_id).await,
+        Source::Wise => wise::resync_reporting(state, member_id).await,
+        Source::Yomoni => yomoni::resync_reporting(state, member_id).await,
+        Source::Exchanges => exchanges::resync_all_reporting(state, member_id).await,
+        Source::Wallets => match wallets::resync_all(state, member_id).await {
             Ok(summary) => wallets_result(&summary),
             Err(e) => {
                 tracing::error!("Could not list the wallets of member {member_id}: {e}");
                 result("wallets", SyncStatus::Failed, "Unexpected sync error")
             }
         },
-        "finary" => match finary::auto_sync(state, member_id).await {
+        Source::Finary => match finary::auto_sync(state, member_id).await {
             Ok(response) => finary_result(response.status),
             Err(e) => {
                 tracing::error!("Finary sync failed unexpectedly for member {member_id}: {e}");
                 result("finary", SyncStatus::Failed, "Unexpected sync error")
             }
         },
-        "louve" => louve::resync_reporting(state, member_id).await,
-        _ => {
+        Source::Louve => louve::resync_reporting(state, member_id).await,
+        Source::Direct(connector) => {
             state
                 .sync
                 .sidecars()
-                .resync_reporting(state, source, member_id)
+                .resync_connector(state, connector, member_id)
                 .await
         }
     }

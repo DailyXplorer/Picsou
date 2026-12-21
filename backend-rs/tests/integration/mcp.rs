@@ -1830,6 +1830,78 @@ async fn profit_and_loss_is_zero_by_default_when_no_account_holds_positions() {
 }
 
 #[tokio::test]
+async fn sync_status_follows_the_plan_and_only_reports_confirmed_member_connections() {
+    let app = TestApp::builder()
+        .with_admin()
+        .env("MCP_PROTOCOL", "STREAMABLE")
+        .spawn()
+        .await;
+    let (uid, mid) = app.create_member("sync-owner", "pass12345678").await;
+    let other = app.create_managed_member("Other").await;
+    let key = app.create_access_key(uid, &["sync:read"]).await;
+    let (mcp, _) = StreamableClient::connect(&app, &key, "2025-11-25").await;
+    let now = app.state.clock.now();
+    picsou::db::query(
+        "INSERT INTO louve_connection (member_id, status, token_state, last_synced_at, created_at, updated_at) \
+         VALUES ($1, 'PENDING', NULL, NULL, $3, $3), ($2, 'CONNECTED', 'other-grant', $3, $3, $3)",
+    )
+    .bind(mid)
+    .bind(other)
+    .bind(now)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    picsou::db::query(
+        "INSERT INTO revolut_session (member_id, remember_credentials, created_at, updated_at) \
+         VALUES ($1, false, $2, $2)",
+    )
+    .bind(mid)
+    .bind(now)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let status = mcp.call_tool_ok(2, "get_sync_status", json!({})).await;
+    let sources: Vec<_> = status
+        .lines()
+        .map(|line| line.split_once(':').unwrap().0)
+        .collect();
+    let expected: Vec<_> = picsou::sync::member_sync::CANONICAL_ORDER
+        .iter()
+        .copied()
+        .filter(|&source| source != "enable-banking-retry")
+        .collect();
+    assert_eq!(sources, expected);
+    for source in ["revolut", "louve"] {
+        assert!(status.contains(&format!(
+            "{source}: NOT_CONNECTED lastSync=none reauth=false"
+        )));
+    }
+
+    for (id, stored, expected) in [
+        (3, "CONNECTED", "CONNECTED"),
+        (4, "ERROR", "FAILED"),
+        (5, "REAUTH_REQUIRED", "NEEDS_REAUTH"),
+    ] {
+        picsou::db::query(
+            "UPDATE louve_connection SET token_state = 'private-grant', status = $2, last_synced_at = $3 WHERE member_id = $1",
+        )
+        .bind(mid)
+        .bind(stored)
+        .bind(now)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+        let status = mcp.call_tool_ok(id, "get_sync_status", json!({})).await;
+        assert!(status.contains(&format!(
+            "louve: {expected} lastSync={} reauth={}",
+            now.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            stored == "REAUTH_REQUIRED"
+        )));
+        assert!(!status.contains("grant"));
+    }
+}
+
+#[tokio::test]
 async fn sync_and_oauth2_tools_enforce_cooldown_and_session_introspection() {
     let app = TestApp::builder()
         .with_admin()
@@ -1969,6 +2041,39 @@ async fn sync_and_oauth2_tools_enforce_cooldown_and_session_introspection() {
     ] {
         app.clock.advance(Duration::from_secs(15 * 60));
         let out = mcp.call_tool_ok(step, tool, json!({})).await;
+        let sources: Vec<_> = out
+            .lines()
+            .map(|line| line.split_once(':').unwrap().0)
+            .collect();
+        let expected: &[&str] = match tool {
+            "trigger_crypto_exchange_sync" => &["crypto-exchanges"],
+            "trigger_bank_sync" => &[
+                "enable-banking",
+                "enable-banking-retry",
+                "simplefin",
+                "wise",
+            ],
+            "trigger_broker_sync" => &[
+                "trade-republic",
+                "bourso",
+                "bourse-direct",
+                "amundi",
+                "fortuneo",
+                "amex",
+                "ibkr",
+                "yomoni",
+                "degiro",
+                "cmes",
+                "corum",
+                "natixis",
+                "lbp",
+                "bnp",
+                "bricks",
+                "sofidy",
+            ],
+            _ => unreachable!(),
+        };
+        assert_eq!(sources, expected, "{tool}");
         if tool == "trigger_broker_sync" {
             assert!(out.contains("yomoni: SKIPPED_NOT_CONNECTED"), "{out}");
             assert!(out.contains("sofidy: NEEDS_REAUTH"), "{out}");

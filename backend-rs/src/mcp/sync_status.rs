@@ -6,39 +6,30 @@ use chrono::{DateTime, SecondsFormat, Utc};
 
 use crate::AppState;
 use crate::ledger::sidecar::SidecarBank;
-use crate::sync::member_sync::CANONICAL_ORDER;
+use crate::sync::member_sync::{Connector, PLAN, Source};
 
 pub async fn describe(state: &AppState, member_id: i64) -> String {
     let mut lines = Vec::new();
-    push_reader(&mut lines, "revolut", revolut(state, member_id).await);
-    push_reader(
-        &mut lines,
-        "enable-banking",
-        banking(state, member_id).await,
-    );
-    // Follow the same membership and order as the jobs, including new sidecars.
-    for &source in CANONICAL_ORDER {
-        if let Some(bank) = SidecarBank::from_source(source) {
-            let status = if bank == SidecarBank::Lbp {
-                lbp_broker(state, member_id).await
-            } else {
-                sidecar_broker(state, bank, member_id).await
-            };
-            push_reader(&mut lines, source, status);
-        }
+    for &(source, _) in PLAN {
+        let status = match source {
+            Source::Direct(Connector::Revolut) => revolut(state, member_id).await,
+            Source::Direct(Connector::Degiro) => degiro(state, member_id).await,
+            Source::Direct(Connector::Bank(SidecarBank::Lbp)) => lbp_broker(state, member_id).await,
+            Source::Direct(Connector::Bank(bank)) => sidecar_broker(state, bank, member_id).await,
+            Source::EnableBanking => banking(state, member_id).await,
+            // A retry uses the very same requisitions, not a second connection.
+            Source::EnableBankingRetry => continue,
+            Source::Ibkr => ibkr(state, member_id).await,
+            Source::SimpleFin => simplefin(state, member_id).await,
+            Source::Wise => wise(state, member_id).await,
+            Source::Yomoni => yomoni(state, member_id).await,
+            Source::Exchanges => exchanges(state, member_id).await,
+            Source::Wallets => wallets(state, member_id).await,
+            Source::Finary => finary(state, member_id).await,
+            Source::Louve => louve(state, member_id).await,
+        };
+        push_reader(&mut lines, source.id(), status);
     }
-    push_reader(&mut lines, "ibkr", ibkr(state, member_id).await);
-    push_reader(&mut lines, "simplefin", simplefin(state, member_id).await);
-    push_reader(&mut lines, "wise", wise(state, member_id).await);
-    push_reader(&mut lines, "yomoni", yomoni(state, member_id).await);
-    push_reader(
-        &mut lines,
-        "crypto-exchanges",
-        exchanges(state, member_id).await,
-    );
-    push_reader(&mut lines, "wallets", wallets(state, member_id).await);
-    push_reader(&mut lines, "finary", finary(state, member_id).await);
-    push_reader(&mut lines, "degiro", degiro(state, member_id).await);
     lines.join("\n")
 }
 
@@ -62,9 +53,10 @@ fn push_reader(lines: &mut Vec<String>, source: &str, result: Result<Vec<String>
 }
 
 async fn revolut(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    // A WebView creates a marker before its first confirmed import.
     let row: Option<(bool, Option<DateTime<Utc>>)> = crate::db::query_as(
         "SELECT remember_credentials, last_synced_at FROM revolut_session \
-         WHERE member_id = $1 ORDER BY id LIMIT 1",
+         WHERE member_id = $1 AND last_synced_at IS NOT NULL ORDER BY id LIMIT 1",
     )
     .bind(member_id)
     .fetch_optional(&state.db)
@@ -224,20 +216,7 @@ async fn wise(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Err
     .bind(member_id)
     .fetch_optional(&state.db)
     .await?;
-    Ok(row
-        .into_iter()
-        .map(|(status_raw, last_synced_at)| {
-            let reauth = status_raw == "REAUTH_REQUIRED";
-            let status = if reauth {
-                "NEEDS_REAUTH"
-            } else if status_raw == "ERROR" {
-                "FAILED"
-            } else {
-                "CONNECTED"
-            };
-            line("wise", status, last_synced_at, reauth, None)
-        })
-        .collect())
+    Ok(connection_status(Source::Wise, row))
 }
 
 async fn yomoni(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Error> {
@@ -247,20 +226,32 @@ async fn yomoni(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::E
     .bind(member_id)
     .fetch_optional(&state.db)
     .await?;
-    Ok(row
-        .into_iter()
-        .map(|(status_raw, last_synced_at)| {
-            let reauth = status_raw == "REAUTH_REQUIRED";
-            let status = if reauth {
-                "NEEDS_REAUTH"
-            } else if status_raw == "ERROR" {
-                "FAILED"
-            } else {
-                "CONNECTED"
-            };
-            line("yomoni", status, last_synced_at, reauth, None)
-        })
-        .collect())
+    Ok(connection_status(Source::Yomoni, row))
+}
+
+async fn louve(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    // A first consent in progress has a row but no grant. A second attempt
+    // leaves the previous grant usable until the member finishes consenting.
+    let row = crate::db::query_as(
+        "SELECT status, last_synced_at FROM louve_connection \
+         WHERE member_id = $1 AND token_state IS NOT NULL",
+    )
+    .bind(member_id)
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(connection_status(Source::Louve, row))
+}
+
+fn connection_status(source: Source, row: Option<(String, Option<DateTime<Utc>>)>) -> Vec<String> {
+    let Some((stored, last_sync)) = row else {
+        return Vec::new();
+    };
+    let (status, reauth) = match stored.as_str() {
+        "REAUTH_REQUIRED" => ("NEEDS_REAUTH", true),
+        "ERROR" => ("FAILED", false),
+        _ => ("CONNECTED", false),
+    };
+    vec![line(source.id(), status, last_sync, reauth, None)]
 }
 
 async fn exchanges(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Error> {

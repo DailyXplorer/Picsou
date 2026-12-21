@@ -45,7 +45,8 @@ can then try again. A persistent database outage can still prevent that write.
 
 - `backend-rs/src/jobs/catch_up.rs` — the tick, the job list, `runNow`
 - `backend-rs/src/jobs/scheduler.rs` — the jobs themselves
-- `backend-rs/src/sync/member_sync.rs` — ordered sources for full and scheduled imports
+- `backend-rs/src/sync/member_sync/plan.rs` — ordered imports and scoped trigger membership
+- `backend-rs/src/sync/member_sync.rs` — per-source execution and post-import work
 - `backend-rs/src/jobs/startup.rs` — the optional startup sync,
   now through `runNow` so it counts as the day's run
 

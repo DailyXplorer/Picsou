@@ -17,9 +17,11 @@ wake-up could therefore leave a portfolio stale until the next slot.
 ## Decision
 
 `SidecarBank` owns the source id and the rules for session invalidation and
-reauthentication. `CANONICAL_ORDER` determines which banks participate in a
-member sync. The dispatcher matches typed banks exhaustively, and MCP reads
-the same list for their statuses. Each new bank needs a scheduling decision.
+reauthentication. The Rust [member sync plan](../../backend-rs/src/sync/member_sync/plan.rs)
+sets the order of imports and the narrowest trigger allowed to run each one.
+`CANONICAL_ORDER` exposes the same order as public source ids. Each new
+source needs an explicit scheduling decision, an import handler and a status
+reader. The Enable Banking retry shares its primary step's connections.
 
 `SyncTemplate` reads the stored session for the member and queues the usual
 import when active. Each strategy still owns the provider calls and any

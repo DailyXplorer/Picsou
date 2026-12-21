@@ -460,7 +460,9 @@ flow. Never send an approval request as part of a scheduled check.
 
 Use the [shared import path](../decisions/2026-12-14-scheduled-sidecars.md).
 Define the source id and session-ending errors on `SidecarBank`. Register the
-handler in `ConnectorSidecars` and add a supported source to `CANONICAL_ORDER`.
+handler in `ConnectorSidecars`. Add a supported source to the
+[member sync plan](../../backend-rs/src/sync/member_sync/plan.rs) with its
+narrowest allowed trigger. Choose `Full` to keep it out of scoped tools.
 Use `template().resync_reporting(state, member_id)` for a standard stored session.
 The [scheduler](scheduler-catch-up.md) and MCP status reader use that order.
 Check the source's behaviour with an active, pending and expired session before

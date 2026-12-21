@@ -47,7 +47,8 @@ A timeout alone gives no reason to expire the session.
    repeat with `DB=sqlite`. Cover partial data, expiry and replacement.
 5. Keep the connector on demand until a synthetic next-day run proves that
    a stored session works without login. Register the dispatcher and decide
-   whether to include `@slug@` in `CANONICAL_ORDER`. Verify counts for both
+   whether to include `@slug@` in `sync/member_sync/plan.rs`. Choose `Full`
+   unless a scoped trigger should also run it. Verify counts for both
    a valid and expired session. Enable `repeatable` only for an idempotent
    read. Never retry a password, code or token rotation.
 

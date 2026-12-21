@@ -1,49 +1,18 @@
 //! SyncTools (6 tools): refresh existing connections (with shared per-member cooldown) and read
 //! connection sync status.
 
-use std::collections::HashSet;
-
 use serde_json::{Map, Value};
 
 use crate::AppState;
 use crate::auth::Auth;
 use crate::error::{AppError, AppResult};
 use crate::http::rate_limit::{Probe, policies};
-use crate::ledger::sidecar::{SidecarBank, SourceSyncResult, SyncStatus};
+use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
 use crate::mcp::sync_status;
 use crate::mcp::tools::{ToolSpec, schema_empty};
-use crate::sync::member_sync;
+use crate::sync::member_sync::{self, Scope};
 
 const SHARED_COOLDOWN_DESCRIPTION: &str = " Cooldown is shared by all MCP trigger tools for this member: one sync every 15 minutes, and four per day.";
-
-const BANK_SOURCES: &[&str] = &[
-    "enable-banking",
-    "enable-banking-retry",
-    "simplefin",
-    "wise",
-];
-// A scoped trigger remains an explicit subset of full sync. Adding a scheduled
-// source must not silently expand which services this tool contacts.
-const BROKER_SOURCES: &[&str] = &[
-    SidecarBank::TradeRepublic.source(),
-    SidecarBank::Bourso.source(),
-    SidecarBank::BourseDirect.source(),
-    SidecarBank::Amundi.source(),
-    SidecarBank::Cmes.source(),
-    SidecarBank::Corum.source(),
-    SidecarBank::Sofidy.source(),
-    SidecarBank::Natixis.source(),
-    SidecarBank::Lbp.source(),
-    SidecarBank::Bnp.source(),
-    SidecarBank::Bricks.source(),
-    SidecarBank::Fortuneo.source(),
-    SidecarBank::Amex.source(),
-    "ibkr",
-    "yomoni",
-    "degiro",
-];
-const EXCHANGE_SOURCES: &[&str] = &["crypto-exchanges"];
-const WALLET_SOURCES: &[&str] = &["wallets"];
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -109,21 +78,21 @@ pub async fn call(
 ) -> AppResult<String> {
     let _ = SHARED_COOLDOWN_DESCRIPTION;
     match name {
-        "trigger_full_sync" => Ok(trigger(state, auth.member_id, None).await),
-        "trigger_bank_sync" => Ok(trigger(state, auth.member_id, Some(BANK_SOURCES)).await),
-        "trigger_broker_sync" => Ok(trigger(state, auth.member_id, Some(BROKER_SOURCES)).await),
+        "trigger_full_sync" => Ok(trigger(state, auth.member_id, Scope::Full).await),
+        "trigger_bank_sync" => Ok(trigger(state, auth.member_id, Scope::Banks).await),
+        "trigger_broker_sync" => Ok(trigger(state, auth.member_id, Scope::Brokers).await),
         "trigger_crypto_exchange_sync" => {
-            Ok(trigger(state, auth.member_id, Some(EXCHANGE_SOURCES)).await)
+            Ok(trigger(state, auth.member_id, Scope::CryptoExchanges).await)
         }
         "trigger_crypto_wallet_sync" => {
-            Ok(trigger(state, auth.member_id, Some(WALLET_SOURCES)).await)
+            Ok(trigger(state, auth.member_id, Scope::CryptoWallets).await)
         }
         "get_sync_status" => Ok(sync_status::describe(state, auth.member_id).await),
         other => Err(AppError::BadRequest(format!("Unknown sync tool: {other}"))),
     }
 }
 
-async fn trigger(state: &AppState, member_id: i64, sources: Option<&[&str]>) -> String {
+async fn trigger(state: &AppState, member_id: i64, scope: Scope) -> String {
     if let Probe::Refused { retry_after } = state
         .limits
         .probe(&policies::MCP_MEMBER_SYNC, &member_id.to_string())
@@ -134,9 +103,7 @@ async fn trigger(state: &AppState, member_id: i64, sources: Option<&[&str]>) -> 
             "MCP sync cooldown is shared by all trigger tools for this member. Try again in {minutes} min."
         );
     }
-    let filter: Option<HashSet<String>> =
-        sources.map(|list| list.iter().map(|s| (*s).to_owned()).collect());
-    let results = member_sync::resync_for_user(state, member_id, filter.as_ref()).await;
+    let results = member_sync::resync_scope(state, member_id, scope).await;
     format_summary(&results)
 }
 

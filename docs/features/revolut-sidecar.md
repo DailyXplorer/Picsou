@@ -265,7 +265,8 @@ POST /api/revolut/sync/confirm {selectedExternalIds, remember, voluntary}
      additive — deselect never deletes; voluntary=true lifts trash tombstones, false leaves them)
    → upsert RevolutSession (lastSyncedAt; encrypted creds iff remember)
 ```
-Scheduled imports use `resync_reporting` after a confirmed import. Server installs
+Scheduled imports use `resync_reporting` after a confirmed import. Until then,
+`get_sync_status` treats the WebView marker as `NOT_CONNECTED`. Server installs
 require the remember opt-in. Desktop can reuse the WebView session without a
 password while the app holds it. Both send `allowLogin=false` and empty credential
 fields. A refusal requires another interactive login. The import checks the original
