@@ -322,6 +322,90 @@ async fn remember_login(
 }
 
 #[tokio::test]
+async fn a_week_of_scheduled_reads_isolates_bnp_expiry_from_revolut() {
+    use super::support::{next_daily_sync, store_session};
+    use picsou::ledger::sidecar::SidecarBank;
+
+    let bnp = MockServer::start().await;
+    let revolut = MockServer::start().await;
+    let app = picsou::testing::TestApp::builder()
+        .with_admin()
+        .env(URL, revolut.uri())
+        .env("BNP_AUTH_URL", bnp.uri())
+        .spawn()
+        .await;
+    let (client, id) = admin(&app).await;
+    app.state.jobs.catch_up.tick(Some(&app.state)).await;
+    settle(&app).await;
+    remember_login(&app, &client, &revolut).await;
+    store_session(&app, SidecarBank::Bnp, id, "jar-0").await;
+
+    let mut previous = Value::Null;
+    for day in 1..=7 {
+        // The two providers fail on different days. Never turn a failed
+        // read into a fresh authentication or a new successful import.
+        let response = match day {
+            2 => ResponseTemplate::new(502).set_body_json(json!({"error":"UPSTREAM_UNAVAILABLE"})),
+            7 => ResponseTemplate::new(401).set_body_json(json!({"error":"SESSION_EXPIRED"})),
+            _ => ResponseTemplate::new(200).set_body_json(wallet()),
+        };
+        Mock::given(method("POST"))
+            .and(path("/sync"))
+            .respond_with(response)
+            .mount(&revolut)
+            .await;
+        if day <= 5 {
+            let response = if day == 5 {
+                ResponseTemplate::new(401).set_body_json(json!({"detail":"SESSION_EXPIRED"}))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "brand":"bnp", "sessionState":format!("jar-{day}"),
+                    "accounts":[{"externalId":"b-1","kind":"CURRENT_ACCOUNT","name":"Current",
+                        "currency":"EUR","balance":n("45"),"transactions":[],
+                        "positions":[],"snapshotComplete":true}]
+                }))
+            };
+            Mock::given(method("POST"))
+                .and(path("/accounts"))
+                .respond_with(response)
+                .mount(&bnp)
+                .await;
+        }
+        next_daily_sync(&app).await;
+        let calls = revolut.received_requests().await.unwrap();
+        assert_eq!(calls.len(), 1, "day {day}");
+        assert_eq!(
+            calls[0].body_json::<Value>().unwrap(),
+            json!({"memberId": id.to_string(),"allowLogin":false,"phoneNumber":"","passcode":""})
+        );
+        let calls = bnp.received_requests().await.unwrap();
+        assert_eq!(calls.len(), usize::from(day <= 5), "day {day}");
+        if day <= 5 {
+            assert_eq!(
+                calls[0].body_json::<Value>().unwrap(),
+                json!({"sessionState":format!("jar-{}", day-1)})
+            );
+        }
+        let client = app.login_admin().await;
+        let status = client.get("/api/bnp/status").send().await.json();
+        assert_eq!(status["isActive"], day < 5, "day {day}: {status}");
+        if day < 5 {
+            assert_eq!(status["syncStatus"], "SUCCESS");
+        } else {
+            assert_eq!(status["lastSyncError"], "SESSION_EXPIRED");
+        }
+        let status = client.get("/api/revolut/status").send().await.json();
+        let last = &status["lastSyncedAt"];
+        assert!(last.is_string());
+        assert_eq!(*last == previous, matches!(day, 2 | 7), "day {day}");
+        previous = last.clone();
+        assert_eq!(count(&app, "SELECT count(*) FROM account").await, 2);
+        bnp.reset().await;
+        revolut.reset().await;
+    }
+}
+
+#[tokio::test]
 async fn quick_sync_only_uses_the_saved_login_after_confirmed_expiry() {
     let sidecar = MockServer::start().await;
     let app = app_with_sidecar(URL, &sidecar).await;

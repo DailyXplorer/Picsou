@@ -418,6 +418,20 @@ PostgreSQL V171 and SQLite V18 initialise the new column on
 An earlier success is unknown if a later failure already replaced it.
 A disconnected or replaced session takes its own history with it.
 
+The integration test `a_week_of_scheduled_reads_isolates_bnp_expiry_from_revolut`
+advances the app clock by seven days, polling twice per day. It checks
+session rotation and expiry at BNP alongside a temporary outage and a final
+profile expiry at Revolut. These are simulated responses. They do not predict
+how long either bank will accept a session.
+
+To measure a real session locally, record only the sign-in time, the last
+successful scheduled import and the first explicit request to sign in again.
+Keep one timeline per connection. Exclude manual sign-ins and start a new
+timeline after each approval. The interval from sign-in to the last success
+is a lower bound. The first refusal supplies an upper bound. An outage, an
+incomplete snapshot or a missed schedule supplies neither. No extra bank
+requests, browser exports or credentials are needed for this observation.
+
 #### Starting an employee savings connector
 
 Run `make new-connector NAME=example-savings` from the repository root.
