@@ -6,6 +6,7 @@ Credentials, OTP values, cookies and raw financial responses are never logged.
 """
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -798,9 +799,41 @@ async def _dispose_pending_state(state: dict[str, Any]) -> None:
 
 
 _pending = PendingStore(dispose=_dispose_pending_state, log=log, ttl_seconds=PENDING_TTL_SECONDS)
+# The import is queued immediately after login. Keep at most one empty
+# process for that handoff, separate from attempts still awaiting an OTP.
+_ready = PendingStore(dispose=_dispose_pending_state, log=log, ttl_seconds=5, sweep_seconds=1, max_size=1)
+
+
+class _Cleanup:
+    async def sweeper(self) -> None:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(_pending.sweeper())
+            tasks.create_task(_ready.sweeper())
+
+    async def close_all(self) -> None:
+        await _pending.close_all()
+        await _ready.close_all()
+
+
+def _session_key(session: str) -> str:
+    # Rust returns the opaque string unchanged. Do not retain another cookie jar.
+    return hashlib.sha256(session.encode()).hexdigest()
+
+
+async def _park_for_import(session: str, context: BrowserContext, browser: Browser, pw: Playwright) -> bool:
+    try:
+        await asyncio.wait_for(context.close(), timeout=RESOURCE_CLOSE_TIMEOUT_SECONDS)
+    except Exception:
+        log.warning("Bourse Direct login context cleanup failed")
+        return False
+    return await _ready.put(_session_key(session), {
+        "browser": browser, "playwright": pw, "created_at": time.time(),
+    })
+
+
 app = create_app(
     request_log=(log, "Bourse Direct"),
-    background=_pending,
+    background=_Cleanup(),
     validation_detail=otp_field_detail(),
 )
 
@@ -874,6 +907,7 @@ def _portfolio_http_exception(status: int, *, has_retry_after: bool | None = Non
 @app.post("/initiate", response_model=InitiateResponse)
 async def initiate(req: InitiateRequest) -> dict:
     await _pending.expire()
+    transferred = False
     process_id = str(uuid.uuid4())
     pw: Playwright | None = None
     browser: Browser | None = None
@@ -924,24 +958,25 @@ async def initiate(req: InitiateRequest) -> dict:
                 "playwright": pw, "browser": browser, "context": context,
                 "page": page, "created_at": time.time(),
             })
+            transferred = True
             return {"processId": process_id, "mfaRequired": True, "mfaType": "OTP", "sessionState": None}
         except PlaywrightTimeoutError:
             if "login" in page.url:
                 raise HTTPException(status_code=401, detail="INVALID_CREDENTIALS")
             state = await _wait_for_session_state(context, page)
-            await _close_resources(context, browser, pw)
+            transferred = await _park_for_import(state, context, browser, pw)
             return {"processId": None, "mfaRequired": False, "mfaType": None, "sessionState": state}
     except HTTPException:
-        await _close_resources(context, browser, pw)
         raise
     except PlaywrightError as exc:
-        await _close_resources(context, browser, pw)
         log.warning("Bourse Direct authentication initiation failed", exc_info=True)
         raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE") from exc
     except Exception as exc:
-        await _close_resources(context, browser, pw)
         log.exception("Unexpected Bourse Direct authentication initiation failure")
         raise HTTPException(status_code=500, detail="INTERNAL_ERROR") from exc
+    finally:
+        if not transferred:
+            await _close_resources(context, browser, pw)
 
 
 @app.post("/complete", response_model=SessionResponse)
@@ -950,6 +985,7 @@ async def complete(req: CompleteRequest) -> dict:
     if not state:
         raise HTTPException(status_code=410, detail="AUTH_ATTEMPT_EXPIRED")
     page: Page = state["page"]
+    transferred = False
     try:
         inputs = page.locator('.code-input.react-code-input input, input[data-id]')
         if await inputs.count() < 6:
@@ -970,6 +1006,9 @@ async def complete(req: CompleteRequest) -> dict:
         if submit:
             await submit.click()
         session_state = await _wait_for_session_state(state["context"], page)
+        transferred = await _park_for_import(
+            session_state, state["context"], state["browser"], state["playwright"],
+        )
         return {"sessionState": session_state}
     except HTTPException:
         raise
@@ -980,7 +1019,8 @@ async def complete(req: CompleteRequest) -> dict:
         log.exception("Unexpected Bourse Direct authentication completion failure")
         raise HTTPException(status_code=500, detail="INTERNAL_ERROR") from exc
     finally:
-        await _dispose_pending_state(state)
+        if not transferred:
+            await _dispose_pending_state(state)
 
 
 @app.post("/accounts", response_model=list[AccountPayload])
@@ -996,8 +1036,15 @@ async def accounts(req: AccountsRequest) -> list[AccountPayload]:
     browser: Browser | None = None
     context: BrowserContext | None = None
     try:
-        pw = await async_playwright().start()
-        browser = await pw.chromium.launch(headless=True, proxy=proxy_from_env())
+        ready = await _ready.take(_session_key(req.sessionState))
+        if ready and not ready["browser"].is_connected():
+            await _dispose_pending_state(ready)
+            ready = None
+        if ready:
+            pw, browser = ready["playwright"], ready["browser"]
+        else:
+            pw = await async_playwright().start()
+            browser = await pw.chromium.launch(headless=True, proxy=proxy_from_env())
         context = await browser.new_context(storage_state=storage_state, locale="fr-FR")
         await _mark_portfolio_onboarding_complete(context)
         modern = ModernPortfolioCollector()

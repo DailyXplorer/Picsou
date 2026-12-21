@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import unittest
@@ -5,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+import main
 
 from main import (
     PENDING_TTL_SECONDS,
@@ -98,6 +100,61 @@ class PendingAuthenticationLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(raised.exception.status_code, 502)
         self.assertEqual(raised.exception.detail, "UPSTREAM_UNAVAILABLE")
+
+
+class FirstImportTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.addAsyncCleanup(main._ready.close_all)
+        self.session = json.dumps({"cookies": [{"name": "CAPITOL", "value": "synthetic"}]})
+        self.browser = MagicMock()
+        self.browser.close = AsyncMock()
+        self.browser.new_context = AsyncMock()
+        self.driver = FakeResource("stop")
+
+    async def test_completion_hands_only_the_browser_to_one_matching_import(self):
+        login = FakeResource("close")
+        page = MagicMock()
+        inputs = page.locator.return_value
+        inputs.count = AsyncMock(return_value=6)
+        inputs.nth.return_value.fill = AsyncMock()
+        await _pending.put("attempt", {
+            "context": login, "page": page, "browser": self.browser,
+            "playwright": self.driver, "created_at": time.time(),
+        })
+        with (
+            patch("main._first_visible", new=AsyncMock(return_value=None)),
+            patch("main._wait_for_session_state", new=AsyncMock(return_value=self.session)),
+        ):
+            result = await main.complete(main.CompleteRequest(processId="attempt", code="123456"))
+        self.assertEqual(login.calls, 1)
+        self.browser.close.assert_not_awaited()
+        self.assertEqual(self.driver.calls, 0)
+        self.assertIsNone(await main._ready.take(main._session_key(self.session + " ")))
+        context = MagicMock()
+        context.new_page = AsyncMock()
+        context.close = AsyncMock()
+        self.browser.new_context.return_value = context
+        with (
+            patch("main.async_playwright", side_effect=AssertionError("second launch")),
+            patch("main._mark_portfolio_onboarding_complete", new=AsyncMock()),
+            patch("main._portfolio_accounts", new=AsyncMock(return_value=("modern", []))),
+        ):
+            await main.accounts(main.AccountsRequest(**result))
+        self.browser.new_context.assert_awaited_once_with(storage_state=json.loads(self.session), locale="fr-FR")
+        self.assertEqual(len(main._ready), 0)
+        context.close.assert_awaited_once()
+        self.browser.close.assert_awaited_once()
+        self.assertEqual(self.driver.calls, 1)
+
+    async def test_abandoned_import_expires_and_failed_context_close_never_parks(self):
+        self.assertFalse(await main._park_for_import(self.session, FailingResource(), self.browser, self.driver))
+        self.assertEqual(len(main._ready), 0)
+        with patch("main.time.time", return_value=time.time() - 6):
+            self.assertTrue(await main._park_for_import(
+                self.session, FakeResource("close"), self.browser, self.driver))
+        self.assertIsNone(await main._ready.take(main._session_key(self.session)))
+        self.browser.close.assert_awaited_once()
+        self.assertEqual(self.driver.calls, 1)
 
 
 class RequestContractTest(unittest.TestCase):

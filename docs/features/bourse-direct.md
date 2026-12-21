@@ -30,14 +30,21 @@ replaces the last valid portfolio.
    most ten minutes and the caller receives a one-use `processId`.
 3. `POST /complete` atomically claims that process, submits the six-digit code
    and explicitly avoids trusting the device.
-4. The sidecar returns Playwright's complete storage state. The Java backend
-   encrypts it through `CryptoEncryption` before writing
+4. The sidecar returns Playwright's complete storage state. The Rust backend
+   encrypts it before writing
    `sidecar_session` (`bank = 'BOURSE_DIRECT'`).
 
 The login, password and one-time code are never stored or logged. Pending
 browser contexts are closed after completion, failure, expiry, sidecar shutdown
 and by a periodic expiry sweep. Concurrent attempts to complete the same
 `processId` cannot reuse a browser context.
+
+After login, with or without a code, the worker closes the login context.
+It can keep one empty Chromium process for five seconds. Only the first
+import with the exact returned session can claim it. That import creates
+a new context from the supplied storage state. Expired, disconnected or
+unmatched processes cannot serve the request. A later sync starts Chromium
+as usual.
 
 ## Portfolio collection contract
 
