@@ -1,0 +1,91 @@
+name: Picsou Alpha for Apple Silicon
+on:
+  push:
+    branches: [build/picsou-mac-alpha]
+permissions: {contents: read}
+
+jobs:
+  app:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: '3.12'}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - name: Label the disposable checkout and build the frontend
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          version="$(node -p "require('./frontend/package.json').version")-alpha.$GITHUB_RUN_NUMBER"
+          python3 .github/scripts/desktop_release.py stamp "$version"
+          echo "VITE_APP_VERSION=$version" >> "$GITHUB_ENV"
+          cd frontend
+          bun install --frozen-lockfile
+          VITE_APP_VERSION="$version" bun run build
+      - name: Assemble the macOS runtime
+        run: python3 desktop/scripts/fetch_runtime.py --target macos
+      - name: Distinguish the alpha in the Dock
+        working-directory: desktop/src-tauri
+        run: |
+          mkdir -p "$RUNNER_TEMP/car"
+          cp -R icons/Icon.icon "$RUNNER_TEMP/Icon.icon"
+          # The Alpha coin uses the dark ink background from the project palette.
+          node -e 'const fs=require("fs"),f=process.argv[1],icon=JSON.parse(fs.readFileSync(f));icon.fill.solid="srgb:0.05490,0.06667,0.08627,1.00000";fs.writeFileSync(f,JSON.stringify(icon))' "$RUNNER_TEMP/Icon.icon/icon.json"
+          xcrun actool "$RUNNER_TEMP/Icon.icon" --compile "$RUNNER_TEMP/car" --app-icon Icon --platform macosx --target-device mac --minimum-deployment-target 11.0 --output-partial-info-plist "$RUNNER_TEMP/car/p.plist"
+          cp "$RUNNER_TEMP/car/Assets.car" icons/
+      - name: Build Picsou Alpha
+        working-directory: desktop/src-tauri
+        run: npx --yes @tauri-apps/cli@2.12.4 build --bundles app --config alpha.conf.json
+      - name: Verify the bundle and the isolated first start
+        run: |
+          set -eu
+          cd desktop/src-tauri/target/release/bundle/macos
+          app="$PWD/Picsou Alpha.app"
+          data="$HOME/Library/Application Support/com.picsou.desktop.alpha"
+          stable="$HOME/Library/Application Support/com.picsou.desktop"
+          test ! -e "$stable"
+          test ! -e "$data"
+          codesign --verify --strict --verbose=2 "$app"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.picsou.desktop.alpha
+          lipo -verify_arch arm64 "$app/Contents/MacOS/picsou-desktop"
+          open -n "$app"
+          for i in $(seq 1 90); do
+            if test -s "$data/desktop-port"; then
+              port=$(cat "$data/desktop-port")
+              if curl --max-time 3 -fs "http://127.0.0.1:$port/actuator/health/readiness" > /dev/null; then break; fi
+            fi
+            sleep 2
+          done
+          test -f "$data/picsou.db"
+          test ! -e "$stable"
+          test "$(cat "$data/app-version")" = "$VITE_APP_VERSION"
+          curl -fs "http://127.0.0.1:$port/api/setup/status" | jq -e '.needsSetup == true'
+          curl -fs "http://127.0.0.1:$port/actuator/info" | jq -e '(.app.desktop | tostring) == "true"'
+          curl -fs "http://127.0.0.1:$port/" > "$RUNNER_TEMP/index.html"
+          grep -q '<div id="root"' "$RUNNER_TEMP/index.html"
+          pkill -TERM -f "$app/Contents/MacOS/picsou-desktop" || true
+      - name: Package the signed app
+        run: |
+          cd desktop/src-tauri/target/release/bundle/macos
+          ditto -c -k --sequesterRsrc --keepParent "Picsou Alpha.app" "$GITHUB_WORKSPACE/Picsou-Alpha-arm64.zip"
+          cd "$GITHUB_WORKSPACE"
+          shasum -a 256 Picsou-Alpha-arm64.zip > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Picsou-Alpha-arm64
+          path: |
+            Picsou-Alpha-arm64.zip
+            SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Exercise the native shell tests
+        working-directory: desktop/src-tauri
+        run: cargo test --release --locked --bin picsou-desktop
