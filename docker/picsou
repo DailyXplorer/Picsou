@@ -131,16 +131,19 @@ fi
 # and one browser profile, even when several Chromium banks are enabled.
 COMPOSE_PROFILES=
 PICSOU_BROWSER_BANKS=
-IFS=, read -ra banks <<< "$profiles"
-for bank in "${banks[@]}"; do
-    grep -Fxq -- "$bank" <<< "$available" || fail "Invalid bank in $state."
-    if is_shared "$bank"; then
-        PICSOU_BROWSER_BANKS=${PICSOU_BROWSER_BANKS:+$PICSOU_BROWSER_BANKS,}$bank
-    else
-        [[ $mode != alpha ]] || fail "No alpha adapter for $bank. Refusing to start a separate service."
-        COMPOSE_PROFILES=${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}$bank
-    fi
-done
+# With nounset, macOS Bash 3.2 treats an empty array as an unset variable.
+if [[ -n $profiles ]]; then
+    IFS=, read -ra banks <<< "$profiles"
+    for bank in "${banks[@]}"; do
+        grep -Fxq -- "$bank" <<< "$available" || fail "Invalid bank in $state."
+        if is_shared "$bank"; then
+            PICSOU_BROWSER_BANKS=${PICSOU_BROWSER_BANKS:+$PICSOU_BROWSER_BANKS,}$bank
+        else
+            [[ $mode != alpha ]] || fail "No alpha adapter for $bank. Refusing to start a separate service."
+            COMPOSE_PROFILES=${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}$bank
+        fi
+    done
+fi
 if [[ -n $PICSOU_BROWSER_BANKS ]]; then
     COMPOSE_PROFILES=${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}browser
 fi

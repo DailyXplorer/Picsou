@@ -226,8 +226,10 @@ ranges excluded).
 
 ### Personal installation
 
-From a fresh checkout, run `./docker/picsou` with Bash, OpenSSL and Docker
-Compose v2.24 or newer. The launcher uses the [SQLite Compose stack](#sqlite-compose-stack-dockercomposesqliteyml)
+From a fresh checkout, run `./docker/picsou` with Bash 3.2 or newer, OpenSSL
+and Docker Compose v2.24 or newer. With no optional banks selected, both
+the personal and alpha launchers start the app alone, including with the
+Bash version shipped with macOS. The launcher uses the [SQLite Compose stack](#sqlite-compose-stack-dockercomposesqliteyml)
 and binds to `127.0.0.1:8080`. It waits for the app's health check. Set
 `PICSOU_HTTP_BIND=127.0.0.1:8081` in your shell to use another local port.
 Keep the same setting for subsequent commands.

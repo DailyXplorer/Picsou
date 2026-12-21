@@ -51,6 +51,14 @@ esac
     return run
 
 
+def test_native_only_starts_with_an_empty_selection(launch, tmp_path):
+    launch("up")
+    launch("add", "bourso")
+    assert (tmp_path / "loads").read_text().splitlines() == ["app.tar.gz"]
+    assert "Enabled  none" in launch("list").stdout
+    assert "browser" not in json.loads((tmp_path / "config.json").read_text())["services"]
+
+
 @pytest.mark.parametrize("selection,primary,mounted", [
     ("bnp revolut", "camoufox", set()),
     ("amex", "amex", set()),
