@@ -351,6 +351,39 @@ logins across this group. Use dedicated containers for separate failure
 boundaries. The [architecture note](../decisions/2026-12-21-single-container.md)
 describes the display and profile isolation.
 
+#### Local alpha measurements
+
+On 2026-12-21 a Linux amd64 VPS with 2 vCPUs and 8 GiB of RAM ran five
+pairs of clean SQLite installations with BNP and Revolut, alternating the
+order. The same release-mode Rust app and bank code ran in both deployments.
+A further five installations ran only the app. Each run used local images,
+an empty data volume and no live bank traffic.
+
+| Deployment | Containers | Ready (s) | Idle RAM (MiB) | Idle CPU (% of one core) | Image layers (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| App alone | 1 | 6.05 | 7.44 | 0.000 | 146.74 |
+| BNP and Revolut in separate services | 3 | 6.19 | 184.05 | 0.418 | 2115.29 |
+| BNP and Revolut in the alpha service | 2 | 6.24 | 204.09 | 0.425 | 3468.12 |
+
+Values are medians. Startup ends when Compose reports healthy and includes
+the health-check interval. RAM excludes inactive file cache. Each run samples
+seven times over about six seconds after probing the UI and health endpoint.
+CPU comes from the change in cgroup CPU time over that window. No increase
+was observed for the app alone in those brief samples. Image size
+counts uncompressed Docker layer chains once per deployment, excluding build
+cache and volumes.
+
+The alpha simplifies deployment. It retains a supervisor and both bank workers
+and ships Chromium, Camoufox and Firefox even for these two Camoufox banks.
+Idle RAM ranged from 184.01 to 199.67 MiB for dedicated services and 204.00
+to 204.23 MiB for the alpha. CPU and startup ranges overlapped. These results
+do not establish peak resource use during sign-in or import.
+
+Run `python3 docker/tests/benchmark_alpha.py` with the four local image
+variables listed in that script. Use `--app-only` for the native baseline.
+The script needs a local Linux Docker socket, Compose, curl and cgroup v2.
+It creates unique projects and deletes only their disposable volumes.
+
 #### App image
 
 For a local build, use a separate image tag and keep the exported variable for
