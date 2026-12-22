@@ -669,6 +669,35 @@ describe('SyncAllModal session providers', () => {
     expect(within(row).queryByText('sync.connectionStatus.active')).not.toBeInTheDocument()
   })
 
+  it('offers BNP recovery without making a failed Desktop sync a mandatory login', async () => {
+    const failed = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'FAILED', webviewLoginSupported: true,
+      lastSyncError: 'UPSTREAM_UNAVAILABLE', lastSuccessfulSyncAt: '2026-03-04T15:00:00Z' }
+    mockStatusEndpoints([], new Map([['/bnp/status', failed]]))
+    const close = vi.fn()
+    renderModal(close)
+    const row = within((await screen.findByText('BNP Paribas / Hello bank!')).closest('li') as HTMLElement)
+    expect(row.getByText('sync.bnp.webview.retryOrReconnect')).toBeInTheDocument()
+    expect(row.getByRole('button', { name: 'sync.all.syncOne' })).toBeEnabled()
+    fireEvent.click(row.getByRole('button', { name: 'sync.all.reconnect' }))
+    expect(navigate).toHaveBeenCalledWith('/sync?tab=bnp')
+    expect(close).toHaveBeenCalledWith(false)
+    expect(apiPost).not.toHaveBeenCalled()
+    expect(apiDelete).not.toHaveBeenCalled()
+  })
+
+  it('only retries a failed BNP read in a batch', async () => {
+    const failed = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'FAILED', webviewLoginSupported: true,
+      lastSyncError: 'UPSTREAM_UNAVAILABLE' }
+    mockStatusEndpoints([], new Map([['/bnp/status', failed]]))
+    apiPost.mockResolvedValue({ data: { ...failed, syncStatus: 'QUEUED' } })
+    renderModal()
+    await screen.findByText('BNP Paribas / Hello bank!')
+    fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/bnp/sync'))
+    expect(apiPost).toHaveBeenCalledTimes(1)
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
   it('syncs each registered sidecar once and releases every row after a batch', async () => {
     const ids = Object.values(SIDECAR_PROVIDER_TO_CONNECTOR_ID)
     const active = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }

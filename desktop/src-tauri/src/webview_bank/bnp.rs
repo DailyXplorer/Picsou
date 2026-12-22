@@ -1759,6 +1759,29 @@ mod tests {
     }
 
     #[test]
+    fn expired_cookie_cannot_shadow_a_live_parent_cookie() {
+        let host = "www.hellobank.fr";
+        let live = StoredCookie {
+            name: "test".into(),
+            value: "active".into(),
+            domain: Some(".hellobank.fr".into()),
+            path: Some("/".into()),
+            expires: None,
+            http_only: Some(true),
+            secure: Some(true),
+            same_site: None,
+        };
+        let stale = StoredCookie {
+            domain: Some(host.into()),
+            value: "expired".into(),
+            expires: Some(1),
+            ..live.clone()
+        };
+        assert_eq!(build_cookie_header(&[live, stale.clone()], host), "test=active");
+        assert!(build_cookie_header(&[stale], host).is_empty());
+    }
+
+    #[test]
     fn cookie_matching_and_merge_handle_undotted_domain_duplicates_and_expires() {
         let now = 1_768_471_200; // 2026-01-15T10:00:00Z
 
