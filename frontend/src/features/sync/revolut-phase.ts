@@ -37,6 +37,7 @@ const ERROR_KEYS: Record<string, string> = {
   HUMAN_VERIFICATION_REQUIRED: 'sync.revolut.errors.humanVerificationRequired',
   UPSTREAM_FORMAT_CHANGED: 'sync.revolut.errors.upstreamFormatChanged',
   SESSION_EXPIRED: 'sync.revolut.errors.sessionExpired',
+  LOCAL_SESSION_MISSING: 'sync.revolut.errors.localSessionMissing',
 }
 
 /**

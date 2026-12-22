@@ -1918,6 +1918,7 @@
         "upstreamFormatChanged": "The sign-in didn't go through. Check your phone number and try again.",
         "authAttemptExpired": "The sign-in attempt expired. Please try again.",
         "sessionExpired": "Your Revolut session has expired. Please reconnect.",
+        "localSessionMissing": "No usable Revolut session on this device. Reconnect Revolut to resume syncing.",
         "serverError": "Unable to reach Revolut. Please try again."
       },
       "selection": {
@@ -1934,6 +1935,8 @@
       "webview": {
         "hint": "Sign in directly on the official Revolut web app in a dedicated window. Picsou never sees your credentials.",
         "connect": "Sign in to Revolut",
+        "rememberSession": "Keep my Revolut session on this device after the next sign-in",
+        "sessionSaved": "Encrypted session saved on this device",
         "reconnect": "Reconnect Revolut",
         "waiting": "Sign in using the Revolut window that just opened…",
         "waitingHint": "Enter your credentials and approve the sign-in on your phone directly on Revolut’s site. The window closes automatically once signed in.",

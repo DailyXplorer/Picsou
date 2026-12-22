@@ -1117,7 +1117,7 @@ impl SourceSyncResult {
         let needs_reauth = match source {
             "trade-republic" if code.is_none() => message == Some("AUTHENTICATION_ERROR"),
             "revolut" => {
-                code == Some("SESSION_EXPIRED")
+                matches!(code, Some("SESSION_EXPIRED" | "LOCAL_SESSION_MISSING"))
                     || (code.is_none() && message == Some("SESSION_EXPIRED"))
             }
             "louve" => matches!(code, Some("SESSION_EXPIRED" | "INVALID_SESSION_STATE")),

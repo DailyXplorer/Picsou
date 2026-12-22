@@ -1216,6 +1216,8 @@ interface SessionExpiry {
 }
 
 export interface RevolutSessionStatus {
+  /** Encrypted WebView session, independent of the server remember-credentials flag. */
+  sessionSaved?: boolean
   connected: boolean
   remembered: boolean
   lastSyncedAt: string | null

@@ -13,6 +13,7 @@ use regex::Regex;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
+use super::desktop;
 use super::progress::{Credentials, PhaseUpdate};
 use crate::AppState;
 use crate::connectors::sidecar::{CallError, JobError, SidecarHttp, SyncError};
@@ -108,6 +109,7 @@ fn unexpected(message: impl Into<String>) -> JobError {
 /// has already tried it, so it must not repeat the token request.
 pub(super) enum Access<'a> {
     Profile,
+    Desktop(&'a super::sync::SessionRow),
     Interactive(&'a Credentials),
     AfterExpiry(&'a Credentials),
 }
@@ -125,7 +127,7 @@ pub async fn sync(
         member_id,
     )));
     let login = match access {
-        Access::Profile => None,
+        Access::Profile | Access::Desktop(_) => None,
         Access::Interactive(c) | Access::AfterExpiry(c) => Some(c),
     };
     let mut body = json!({
@@ -136,6 +138,11 @@ pub async fn sync(
     });
     if matches!(access, Access::AfterExpiry(_)) {
         body["loginAfterExpiry"] = Value::Bool(true);
+    }
+    if let Access::Desktop(row) = access
+        && let Some(saved) = &row.webview_session_enc
+    {
+        body["sessionState"] = Value::String(desktop::restore(state, member_id, saved)?);
     }
     let response = match http
         .send(Method::POST, "/sync", Some(&body), SYNC_TIMEOUT)
@@ -150,6 +157,20 @@ pub async fn sync(
         }
     };
     if !response.is_success() {
+        if let Access::Desktop(row) = access
+            && response.status == StatusCode::UNAUTHORIZED
+        {
+            let reason = response.json::<Value>().ok();
+            if reason == Some(json!({"error":desktop::MISSING})) {
+                desktop::replace(state, member_id, row, None).await?;
+                return Err(coded(desktop::MISSING));
+            }
+            if reason == Some(json!({"error":"SESSION_EXPIRED"})) {
+                desktop::replace(state, member_id, row, None).await?;
+            } else if row.webview_session_enc.is_some() {
+                return Err(sync_error(GENERIC_FAILURE));
+            }
+        }
         // A proxy can answer 401 too. Only the server adapter's explicit
         // profile expiry is permission to try a saved interactive login.
         if matches!(access, Access::Profile)
@@ -167,6 +188,14 @@ pub async fn sync(
     let node: Value = response
         .json()
         .map_err(|_| unexpected("revolut-auth sidecar answered malformed JSON"))?;
+    if let Access::Desktop(row) = access {
+        if let Some(next) = node.get("sessionState").and_then(Value::as_str) {
+            desktop::replace(state, member_id, row, Some(next)).await?;
+        }
+        if node.get("collectionError").is_some() || !node["accounts"].is_array() {
+            return Err(sync_error(GENERIC_FAILURE));
+        }
+    }
     let accounts = parse_accounts(&node)?;
     tracing::info!(
         "Revolut sync complete: {} account(s) for member {member_id}",

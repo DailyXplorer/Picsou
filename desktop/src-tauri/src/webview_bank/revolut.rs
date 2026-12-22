@@ -58,16 +58,16 @@ const MAX_PROGRESS: usize = 64;
 const MAX_RESPONSE_BYTES: usize = 8_000_000;
 const REFRESH_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
-#[derive(Debug, Clone)]
 enum ProcessStatus {
     WaitingLogin,
     Fetching,
-    Done,
+    Done { session_state: Option<String> },
     Cancelled,
     Failed { error_code: &'static str },
 }
 
 struct ProcessEntry {
+    remember_session: bool,
     status: ProcessStatus,
     window_label: String,
     created_at: Instant,
@@ -78,10 +78,46 @@ struct CachedSnapshot {
     payload: RevolutHarvestPayload,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoredRevolutSession {
     device_id: String,
     cookies: Vec<StoredCookie>,
+    #[serde(skip, default = "Instant::now")]
     updated_at: Instant,
+}
+
+impl StoredRevolutSession {
+    fn decode(encoded: &str, now: i64) -> Result<Self, ApiError> {
+        let missing = || ApiError::new(StatusCode::UNAUTHORIZED, "LOCAL_SESSION_MISSING");
+        let mut session: Self = serde_json::from_str(encoded).map_err(|_| missing())?;
+        if session.device_id.trim().is_empty() || !session.cookies.iter().all(cookie_in_scope) {
+            return Err(missing());
+        }
+        session
+            .cookies
+            .retain(|c| c.expires.is_none_or(|end| end > now));
+        if session.cookies.is_empty() {
+            return Err(missing());
+        }
+        Ok(session)
+    }
+
+    fn encode(&self) -> Result<String, ApiError> {
+        serde_json::to_string(self)
+            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReply {
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    payload: Option<RevolutHarvestPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collection_error: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,8 +139,10 @@ pub struct RevolutWebviewManager {
     processes: Mutex<HashMap<String, ProcessEntry>>,
     snapshots: Mutex<HashMap<String, CachedSnapshot>>,
     sessions: Mutex<HashMap<String, StoredRevolutSession>>,
-    progress: Mutex<HashMap<String, ProgressSnapshot>>,
+    progress: Arc<Mutex<HashMap<String, ProgressSnapshot>>>,
     http: reqwest::Client,
+    #[cfg(test)]
+    fixture: Option<fn(&Mutex<Vec<StoredCookie>>, &str, &str) -> FetchResponse>,
 }
 
 impl RevolutWebviewManager {
@@ -115,12 +153,21 @@ impl RevolutWebviewManager {
             .user_agent(REFRESH_USER_AGENT)
             .build()
             .expect("reqwest client");
+        Self::with_client(http, Arc::default())
+    }
+
+    fn with_client(
+        http: reqwest::Client,
+        progress: Arc<Mutex<HashMap<String, ProgressSnapshot>>>,
+    ) -> Self {
         Self {
             processes: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            progress: Mutex::new(HashMap::new()),
+            progress,
             http,
+            #[cfg(test)]
+            fixture: None,
         }
     }
 
@@ -128,6 +175,7 @@ impl RevolutWebviewManager {
         self: &Arc<Self>,
         app: AppHandle,
         member_id: &str,
+        remember_session: bool,
     ) -> Result<WebviewStartResponse, ApiError> {
         let member_key = normalize_member_key(member_id);
 
@@ -176,6 +224,7 @@ impl RevolutWebviewManager {
             procs.insert(
                 process_id.clone(),
                 ProcessEntry {
+                    remember_session,
                     status: ProcessStatus::WaitingLogin,
                     window_label: window_label.clone(),
                     created_at: Instant::now(),
@@ -260,7 +309,7 @@ impl RevolutWebviewManager {
                 error_code: "AUTH_ATTEMPT_EXPIRED",
             };
         }
-        Ok(match &entry.status {
+        Ok(match &mut entry.status {
             ProcessStatus::WaitingLogin => WebviewStatusResponse {
                 status: "WAITING_LOGIN",
                 session_state: None,
@@ -271,9 +320,9 @@ impl RevolutWebviewManager {
                 session_state: None,
                 error_code: None,
             },
-            ProcessStatus::Done => WebviewStatusResponse {
+            ProcessStatus::Done { session_state } => WebviewStatusResponse {
                 status: "DONE",
-                session_state: None,
+                session_state: session_state.take(),
                 error_code: None,
             },
             ProcessStatus::Cancelled => WebviewStatusResponse {
@@ -425,6 +474,55 @@ impl RevolutWebviewManager {
         Ok(())
     }
 
+    /// The backend owns remembered sessions. A restored request must not populate
+    /// the live session cache after Forget or race a new interactive sign-in.
+    pub async fn read(&self, member_id: &str, saved: Option<&str>) -> Result<SyncReply, ApiError> {
+        let key = normalize_member_key(member_id);
+        let complete = |payload| SyncReply {
+            payload: Some(payload),
+            session_state: None,
+            collection_error: None,
+        };
+        let Some(encoded) = saved else {
+            return self.sync_member(member_id).await.map(complete);
+        };
+        if let Some(snapshot) = self.take_cached_snapshot(&key) {
+            return Ok(complete(snapshot));
+        }
+        let profile = StoredRevolutSession::decode(encoded, Utc::now().timestamp())?;
+        let revision = profile.updated_at;
+        let reader = Self {
+            #[cfg(test)]
+            fixture: self.fixture,
+            ..Self::with_client(self.http.clone(), Arc::clone(&self.progress))
+        };
+        reader
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), profile);
+        let result = reader.sync_member(member_id).await;
+        let sessions = reader.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let replacement = sessions
+            .get(&key)
+            .filter(|s| s.updated_at != revision && !s.cookies.is_empty())
+            .map(StoredRevolutSession::encode)
+            .transpose()?;
+        match result {
+            Ok(payload) => Ok(SyncReply {
+                session_state: replacement,
+                ..complete(payload)
+            }),
+            // Only a verified refresh can advance the revision before a failed read.
+            Err(err) if err.status.is_server_error() && replacement.is_some() => Ok(SyncReply {
+                payload: None,
+                session_state: replacement,
+                collection_error: Some(err.detail),
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Serves `POST /revolut/sync` and `POST /revolut/accounts`: returns a fresh in-memory
     /// snapshot captured from the native WebView, or replays stored retail cookies over `reqwest`
     /// if the session is still alive, returning `401 SESSION_EXPIRED` when re-login is needed.
@@ -446,10 +544,16 @@ impl RevolutWebviewManager {
                 .map(|s| (s.device_id.clone(), s.cookies.clone(), s.updated_at))
         };
         let Some((device_id, cookies, mut revision)) = stored else {
-            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED"));
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "LOCAL_SESSION_MISSING",
+            ));
         };
         if cookies.is_empty() || device_id.is_empty() {
-            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED"));
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "LOCAL_SESSION_MISSING",
+            ));
         }
 
         self.set_progress(&key, "CHECKING_SESSION", None);
@@ -575,17 +679,6 @@ impl RevolutWebviewManager {
         }
     }
 
-    fn mark_done(&self, process_id: &str) {
-        let mut procs = self.processes.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = procs.get_mut(process_id) {
-            // Only an attempt still being read may complete: one that failed or was cancelled
-            // meanwhile stays so, whatever the harvest it had started returns.
-            if matches!(entry.status, ProcessStatus::Fetching) {
-                entry.status = ProcessStatus::Done;
-            }
-        }
-    }
-
     fn mark_failed(&self, process_id: &str, error_code: &'static str) {
         let mut procs = self.processes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = procs.get_mut(process_id) {
@@ -605,17 +698,8 @@ impl RevolutWebviewManager {
             .is_some_and(|e| matches!(e.status, ProcessStatus::WaitingLogin))
     }
 
-    fn is_fetching(&self, process_id: &str) -> bool {
-        let procs = self.processes.lock().unwrap_or_else(|e| e.into_inner());
-        procs
-            .get(process_id)
-            .is_some_and(|e| matches!(e.status, ProcessStatus::Fetching))
-    }
-
-    /// Ends a harvest. Its session and its snapshot are keyed by member, not by attempt, so they
-    /// are kept only while the attempt is still being read: one cancelled or failed meanwhile
-    /// must not leave the member connected with what it returned. They are stored before the
-    /// attempt shows as done, so the sync that follows finds them.
+    /// Publish the snapshot and the one-time handoff under the attempt lock.
+    /// Cancelling a login while collection runs must leave no new session.
     fn complete_harvest(
         &self,
         process_id: &str,
@@ -623,14 +707,33 @@ impl RevolutWebviewManager {
         payload: RevolutHarvestPayload,
         session: Option<(String, Vec<StoredCookie>)>,
     ) -> bool {
-        if !self.is_fetching(process_id) {
+        let mut processes = self.processes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = processes
+            .get_mut(process_id)
+            .filter(|entry| matches!(entry.status, ProcessStatus::Fetching))
+        else {
             return false;
-        }
+        };
+        // A reconnect without cookies must not inherit the previous bank login.
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(member_key);
+        let mut session_state = None;
         if let Some((device_id, cookies)) = session {
-            self.store_session(member_key.to_owned(), device_id, cookies);
+            if entry.remember_session {
+                let profile = StoredRevolutSession {
+                    device_id,
+                    cookies,
+                    updated_at: Instant::now(),
+                };
+                session_state = profile.encode().ok();
+            } else {
+                self.store_session(member_key.to_owned(), device_id, cookies);
+            }
         }
         self.remember_snapshot(member_key, payload);
-        self.mark_done(process_id);
+        entry.status = ProcessStatus::Done { session_state };
         true
     }
 
@@ -842,6 +945,10 @@ impl RevolutWebviewManager {
         path: &str,
         params: &[(String, String)],
     ) -> FetchResponse {
+        #[cfg(test)]
+        if let Some(fixture) = self.fixture {
+            return fixture(jar, device_id, path);
+        }
         let cookie_header = {
             let guard = jar.lock().unwrap_or_else(|e| e.into_inner());
             build_cookie_header(&guard, API_HOST)
@@ -1249,10 +1356,95 @@ pub fn cookie_in_scope(cookie: &StoredCookie) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn remembered_login_survives_a_fresh_bridge_and_preserves_a_verified_rotation() {
+        let saved = {
+            let bridge = RevolutWebviewManager::new();
+            bridge.processes.lock().unwrap().insert(
+                "first".into(),
+                ProcessEntry {
+                    remember_session: true,
+                    status: ProcessStatus::Fetching,
+                    window_label: "test".into(),
+                    created_at: Instant::now(),
+                },
+            );
+            let cookies = serde_json::from_value(json!([{
+                "name":"test", "value":"first", "domain":"app.revolut.com", "secure":true
+            }]))
+            .unwrap();
+            assert!(bridge.complete_harvest(
+                "first",
+                "42",
+                RevolutHarvestPayload { accounts: vec![] },
+                Some(("device".into(), cookies))
+            ));
+            let saved = bridge.get_status("first").unwrap().session_state.unwrap();
+            assert!(bridge.get_status("first").unwrap().session_state.is_none());
+            saved
+        };
+
+        // No cache survives this boundary. Only synthetic replies reach the reader.
+        let mut fresh = RevolutWebviewManager::new();
+        fresh.fixture = Some(|jar, device, path| {
+            assert_eq!(device, "device");
+            if path == TOKEN_REFRESH_PATH {
+                let mut jar = jar.lock().unwrap();
+                assert_eq!(jar[0].value, "first");
+                jar[0].value = "second".into();
+                return FetchResponse {
+                    status: 200,
+                    data: None,
+                };
+            }
+            FetchResponse {
+                status: 503,
+                data: None,
+            }
+        });
+        let result = fresh.read("42", Some(&saved)).await.unwrap();
+        assert_eq!(result.collection_error, Some("UPSTREAM_UNAVAILABLE"));
+        assert!(result.payload.is_none());
+        let next = result.session_state.unwrap();
+        fresh.fixture = Some(|jar, _, path| {
+            assert_eq!(jar.lock().unwrap()[0].value, "second");
+            let data = if path == WALLETS_PATH {
+                json!({"PERSONAL":[{"id":"w1", "pockets":[{"id":"p1","type":"CURRENT","currency":"EUR","balance":100}]}]})
+            } else {
+                json!([])
+            };
+            FetchResponse {
+                status: 200,
+                data: Some(data),
+            }
+        });
+        let read = fresh.read("42", Some(&next)).await.unwrap();
+        assert!(!read.payload.unwrap().accounts.is_empty());
+        assert!(fresh.sessions.lock().unwrap().is_empty());
+        fresh.fixture = Some(|_, _, _| FetchResponse {
+            status: 401,
+            data: None,
+        });
+        let rejected = fresh.read("42", Some(&next)).await.err().unwrap();
+        assert_eq!(rejected.detail, "SESSION_EXPIRED");
+    }
+
+    #[test]
+    fn refuses_invalid_or_expired_saved_profiles_before_any_request() {
+        for cookie in [
+            json!({"name":"test","value":"x","domain":"example.com"}),
+            json!({"name":"test","value":"x","domain":"app.revolut.com","expires":42}),
+        ] {
+            let saved = json!({"deviceId":"device","cookies":[cookie]}).to_string();
+            assert!(StoredRevolutSession::decode(&saved, 42).is_err());
+        }
+    }
+
     #[test]
     fn a_harvest_of_a_failed_attempt_connects_nobody() {
         let manager = RevolutWebviewManager::new();
         let attempt = |status| ProcessEntry {
+            remember_session: false,
             status,
             window_label: "w".to_owned(),
             created_at: Instant::now(),
@@ -1304,13 +1496,19 @@ mod tests {
         manager.processes.lock().unwrap().insert(
             "p".to_owned(),
             ProcessEntry {
+                remember_session: false,
                 status: ProcessStatus::Fetching,
                 window_label: "w".to_owned(),
                 created_at: Instant::now(),
             },
         );
         manager.mark_failed("p", "AUTH_ATTEMPT_EXPIRED");
-        manager.mark_done("p");
+        assert!(!manager.complete_harvest(
+            "p",
+            "member",
+            RevolutHarvestPayload { accounts: vec![] },
+            None
+        ));
         assert!(matches!(
             manager.processes.lock().unwrap()["p"].status,
             ProcessStatus::Failed { .. }
@@ -1444,7 +1642,7 @@ mod tests {
 
         let second = mgr.sync_member("7").await.unwrap_err();
         assert_eq!(second.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(second.detail, "SESSION_EXPIRED");
+        assert_eq!(second.detail, "LOCAL_SESSION_MISSING");
     }
 
     #[test]

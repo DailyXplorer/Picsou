@@ -12,6 +12,11 @@ const failed: SyncProgress = {
 }
 
 describe('revolutErrorLabel', () => {
+  it('distinguishes a missing local profile from a bank expiry', () => {
+    expect(revolutErrorLabel(t, { ...failed, errorCode: 'LOCAL_SESSION_MISSING' }))
+      .toBe('sync.revolut.errors.localSessionMissing')
+  })
+
   it('translates a captcha instead of showing the backend sentence', () => {
     expect(revolutErrorLabel(t, { ...failed, errorCode: 'HUMAN_VERIFICATION_REQUIRED' }))
       .toBe('sync.revolut.errors.humanVerificationRequired')

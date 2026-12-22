@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@astryxdesign/core/Button'
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput'
 import { Heading } from '@astryxdesign/core/Heading'
 import { Icon } from '@astryxdesign/core/Icon'
 import { Text } from '@astryxdesign/core/Text'
@@ -250,6 +251,7 @@ const EMPTY_REVOLUT_CREDENTIALS: RevolutCredentials = { phoneNumber: '', passcod
 export function RevolutWizard({ onDone, onBack }: { onDone: () => void; onBack: () => void }) {
   const { t } = useTranslation()
   const [credentials, setCredentials] = useState<RevolutCredentials>(EMPTY_REVOLUT_CREDENTIALS)
+  const [rememberSession, setRememberSession] = useState(false)
   // Set once a discovery completes successfully; distinguishes a fresh mount (no result yet,
   // possibly stale cached progress from an earlier discovery elsewhere) from an actual result.
   const [result, setResult] = useState<{ remember: boolean } | null>(null)
@@ -347,6 +349,13 @@ export function RevolutWizard({ onDone, onBack }: { onDone: () => void; onBack: 
           webviewSupported ? (
             <ConnectorSection>
               <Text color="secondary">{t('sync.revolut.webview.hint')}</Text>
+              <CheckboxInput
+                id="revolut-wizard-remember-session"
+                label={t('sync.revolut.webview.rememberSession')}
+                value={rememberSession}
+                onChange={setRememberSession}
+                isDisabled={busy}
+              />
               <Button
                 label={webviewStarting ? t('sync.revolut.syncing') : t('sync.revolut.webview.connect')}
                 icon={<Icon icon={Bank} />}
@@ -354,7 +363,7 @@ export function RevolutWizard({ onDone, onBack }: { onDone: () => void; onBack: 
                 width="100%"
                 isLoading={webviewStarting}
                 isDisabled={busy}
-                onClick={() => void startWebview()}
+                onClick={() => void startWebview(rememberSession)}
               />
             </ConnectorSection>
           ) : remembered ? (

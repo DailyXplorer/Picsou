@@ -597,6 +597,7 @@ column	revolut_session	last_synced_at	timestamptz
 column	revolut_session	member_id	int8
 column	revolut_session	remember_credentials	bool
 column	revolut_session	updated_at	timestamptz
+column	revolut_session	webview_session_enc	text
 column	savings_interest_config	account_id	int8
 column	savings_interest_config	annual_rate	numeric
 column	savings_interest_config	ceiling	numeric

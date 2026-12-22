@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@astryxdesign/core/Button'
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput'
 import { Icon } from '@astryxdesign/core/Icon'
 import { Text } from '@astryxdesign/core/Text'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -26,6 +27,7 @@ const EMPTY_CREDENTIALS: RevolutCredentials = { phoneNumber: '', passcode: '', r
 export function RevolutTab() {
   const { t } = useTranslation()
   const [credentials, setCredentials] = useState<RevolutCredentials>(EMPTY_CREDENTIALS)
+  const [rememberSession, setRememberSession] = useState(false)
   // A success line once the auto-confirm below has saved the discovery; gone as soon as the
   // next sync starts.
   const [justSynced, setJustSynced] = useState(false)
@@ -91,6 +93,7 @@ export function RevolutTab() {
   function handleForget() {
     setErrorMsg(null)
     setJustSynced(false)
+    setRememberSession(false)
     forgetMutation.mutate(undefined, {
       onSuccess: () => setConfirmingForget(false),
       onError: (err: unknown) => {
@@ -111,6 +114,9 @@ export function RevolutTab() {
           <ConnectorNote>
             {t('common.labelColon', { label: t('sync.revolut.lastSync') })} {formatDateTime(status.lastSyncedAt)}
           </ConnectorNote>
+        )}
+        {webviewSupported && status?.sessionSaved && !errorMsg && (
+          <ConnectorNote>{t('sync.revolut.webview.sessionSaved')}</ConnectorNote>
         )}
         {justSynced && !busy && !errorMsg && <ConnectorNote tone="success">{t('sync.revolut.syncSuccess')}</ConnectorNote>}
       </ConnectorStatus>
@@ -137,6 +143,16 @@ export function RevolutTab() {
       {/* Discovery done: the refresh and any new pocket are saved, there is nothing to pick here. */}
       {confirmSync.isPending && <ConnectorWaiting title={t('sync.revolut.selection.importing')} />}
 
+      {webviewSupported && !webviewInProgress && (
+        <CheckboxInput
+          id="revolut-remember-session"
+          label={t('sync.revolut.webview.rememberSession')}
+          value={rememberSession}
+          onChange={setRememberSession}
+          isDisabled={busy || forgetMutation.isPending}
+        />
+      )}
+
       {revolutReady && !webviewInProgress ? (
         <ConnectorSessionActions
           translationPrefix="sync.revolut" syncing={busy} disconnecting={busy || forgetMutation.isPending}
@@ -148,7 +164,7 @@ export function RevolutTab() {
               icon={<Icon icon={Bank} />}
               variant="secondary"
               isDisabled={busy}
-              onClick={() => void startWebview()}
+              onClick={() => void startWebview(rememberSession)}
             />
           )}
         </ConnectorSessionActions>
@@ -162,7 +178,7 @@ export function RevolutTab() {
               variant="primary"
               isLoading={webviewStarting}
               isDisabled={busy}
-              onClick={() => void startWebview()}
+              onClick={() => void startWebview(rememberSession)}
             />
           </div>
         </ConnectorSection>

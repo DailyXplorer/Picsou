@@ -2391,6 +2391,7 @@
         "upstreamFormatChanged": "Die Anmeldung hat nicht geklappt. Prüfe deine Telefonnummer und versuche es erneut.",
         "authAttemptExpired": "Der Anmeldeversuch ist abgelaufen. Bitte versuche es erneut.",
         "sessionExpired": "Deine Revolut-Sitzung ist abgelaufen. Bitte verbinde dich erneut.",
+        "localSessionMissing": "Auf diesem Gerät ist keine Revolut-Sitzung verfügbar. Verbinde Revolut erneut, um die Synchronisierung fortzusetzen.",
         "serverError": "Revolut ist nicht erreichbar. Bitte versuche es erneut."
       },
       "selection": {
@@ -2407,6 +2408,8 @@
       "webview": {
         "hint": "Melde dich direkt im offiziellen Revolut Webportal in einem eigenen Fenster an. Picsou sieht deine Zugangsdaten nie.",
         "connect": "Bei Revolut anmelden",
+        "rememberSession": "Revolut-Sitzung nach der nächsten Anmeldung auf diesem Gerät speichern",
+        "sessionSaved": "Sitzung auf diesem Gerät verschlüsselt gespeichert",
         "reconnect": "Revolut erneut verbinden",
         "waiting": "Melde dich im gerade geöffneten Revolut-Fenster an…",
         "waitingHint": "Gib deine Zugangsdaten ein und bestätige die Anmeldung auf deinem Smartphone direkt auf der Revolut-Website. Das Fenster schließt sich automatisch nach der Anmeldung.",
