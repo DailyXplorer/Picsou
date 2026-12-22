@@ -1016,7 +1016,7 @@ Because the text fields (Application ID + Redirect URI) live in Postgres while t
   needs one successful read with this identifier before the uid changes.
   Without a reliable match a new account can still appear. The feature
   cannot import a passbook the bank does not share.
-  PostgreSQL V177 and SQLite V24 add the optional digest and deadline.
+  PostgreSQL V179 and SQLite V26 add the optional digest and deadline.
 - **A business bank in the list can still fail at authorization**: Enable Banking
   lets an ASPSP declare `required_psu_headers` that must accompany `/auth`.
   Picsou does not send them, so a business bank may now be *findable* yet fail

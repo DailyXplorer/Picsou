@@ -110,6 +110,7 @@ pub(crate) const PLAN: &[(Source, Scope)] = {
         (bank(Cic), Full),
         (bank(Corum), Brokers),
         (bank(Natixis), Brokers),
+        (bank(Linxea), Full),
         (bank(CaisseEpargne), Full),
         (bank(BanquePopulaire), Full),
         (bank(Lbp), Brokers),
