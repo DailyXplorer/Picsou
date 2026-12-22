@@ -34,14 +34,17 @@ async fn session(b: &Bank, status: u16, body: Value) {
 }
 
 async fn savings(b: &Bank, uid: &str, key: &str, amount: &str) {
+    // Give each balance its own account label. The stable identity can
+    // collide across siblings even when their balances are unambiguous.
+    let label = format!("Passbook {uid}");
     for (resource, body) in [
         (
             "details",
-            json!({"details":"Passbook","cash_account_type":"SVGS","currency":"EUR","identification_hash":key}),
+            json!({"details":label,"cash_account_type":"SVGS","currency":"EUR","identification_hash":key}),
         ),
         (
             "balances",
-            json!({"balances":[{"balance_type":"CLBD","balance_amount":{"amount":amount,"currency":"EUR"}}]}),
+            json!({"balances":[{"name":label,"balance_type":"CLBD","balance_amount":{"amount":amount,"currency":"EUR"}}]}),
         ),
     ] {
         Mock::given(method("GET"))

@@ -170,3 +170,4 @@
 170	174	amex stored credentials	SQL	V174__amex_stored_credentials.sql	1649572439	t
 171	175	ibkr cash history backfill	SQL	V175__ibkr_cash_history_backfill.sql	-1833772744	t
 172	176	revolut webview session	SQL	V176__revolut_webview_session.sql	-960156776	t
+173	177	enable banking continuity	SQL	V177__enable_banking_continuity.sql	-1858137270	t
