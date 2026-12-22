@@ -33,7 +33,10 @@ its own lifetime. This option leaves the direct connector and its session intact
 
 When `/accounts` returns a new cookie jar, Picsou stores it before it checks
 the accounts. Once the bank confirms the member is signed in, the adapter
-captures changed cookies before loading the accounts. A later collection
+captures changed cookies before loading the accounts. A balance can
+rotate them again. Both adapters check for a newer replacement after
+parsing balances and before requesting history or holdings. This checks
+the local cookies without making another bank request. A later collection
 failure can return those cookies and the error code together. The original
 brand, landing host and cookie scope must match. A failed login check,
 expired session or blocked browser request cannot renew the session.
@@ -41,7 +44,7 @@ The bank's idle timeout still applies to both BNP Paribas and Hello bank!.
 
 On the server and Desktop, a later read can return an empty list or a partial account
 after a history or securities request fails. The adapter reports
-`PORTFOLIO_INCOMPLETE` and uses only cookies verified before collection.
+`PORTFOLIO_INCOMPLETE` and uses only the latest verified cookies.
 If the accounts are complete but the browser closes or exports an unusable
 jar, Picsou uses that same verified replacement. Without one, the export
 error reaches the importer and the stored session stays unchanged.

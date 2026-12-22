@@ -36,6 +36,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
@@ -1133,9 +1134,12 @@ class BrowserBankClient:
             raise await stop("snapshot_off_site")
         try:
             check_session(await fetch_json(page, INFOS_CLIENT))
-            # Only the confirmed session is eligible. A later error page can
-            # change cookies again, including replacing them with anonymous ones.
-            if previous is not None:
+
+            async def checkpoint() -> None:
+                # The bank can rotate again when returning balances. Never take
+                # cookies from a later history error or a different login page.
+                if previous is None or not on_site(page.url, brand):
+                    return
                 require_clean(state, "snapshot")
                 renewed = await renewed_cookies(state["context"], previous,
                                                  in_scope=lambda cookie: cookie_in_scope(cookie, brand))
@@ -1145,7 +1149,8 @@ class BrowserBankClient:
                     except HTTPException:
                         # An oversized intermediate jar must not block a complete read.
                         pass
-            return await self._snapshot(page)
+            await checkpoint()
+            return await self._snapshot(page, checkpoint)
         except parsers.SessionExpired:
             raise await stop("snapshot_info_dead") from None
         except parsers.ParseError as exc:
@@ -1187,9 +1192,13 @@ class BrowserBankClient:
         item = self._first.pop(self._digest(session_state), None)
         return item[1] if item is not None and item[0] > time.monotonic() else None
 
-    async def _snapshot(self, page: Any) -> tuple[list[dict], list[dict]]:
+    async def _snapshot(self, page: Any, checkpoint: Callable[[], Awaitable[None]]) -> tuple[list[dict], list[dict]]:
         ibans = parsers.parse_ibans(parsers.envelope(await fetch_json(page, "ibans")))
         rows, unsupported = parsers.parse_accounts(parsers.envelope(await fetch_json(page, "accounts")), ibans)
+        # Skip the extra local cookie read when no history or holdings will follow.
+        if any(row["balance"] is not None and not row["cash"]
+               and row["kind"] not in ("ASSURANCE_VIE", "PER", "LOAN") for row in rows):
+            await checkpoint()
         end = date.today()
         window = {"startDate": (end - timedelta(days=365)).strftime("%d%m%Y"), "endDate": end.strftime("%d%m%Y")}
         histories: dict[str, Any] = {}

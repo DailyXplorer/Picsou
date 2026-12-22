@@ -1227,6 +1227,42 @@ class FlowTest(unittest.TestCase):
                 self.assertEqual(bank.decode_session(result["sessionState"]),
                                  (brand, [dict(jar[0], value="renewed")]))
 
+    def test_savings_rotation_survives_a_later_history_outage_but_not_logout(self):
+        for brand in (BNP, HELLO):
+            for expired in (False, True):
+                with self.subTest(brand=brand.name, expired=expired):
+                    jar = [dict(JAR[0], domain=brand.site)]
+                    state = state_for(FakePage(f"https://{brand.site}/secure"), brand)
+                    state["page"].goto = AsyncMock()
+                    state["context"].cookies.return_value = [dict(jar[0], value="initial")]
+
+                    async def fetch(_page, key, body=None):
+                        if key == "accounts":
+                            state["context"].cookies.return_value = [dict(jar[0], value="updated")]
+                            return {"codeRetour": 0, "data": {"infoUdc": {"familleCompte": [
+                                {"idFamilleCompte": "2", "compte": [{"key": "k", "value": "1234",
+                                 "libelleProduit": "Livret A", "soldeDispo": 12}]}]}}}
+                        if key == "history":
+                            state["context"].cookies.return_value = [dict(jar[0], value="error-page")]
+                            if expired:
+                                raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
+                            raise bank.fail(502, "UPSTREAM_UNAVAILABLE")
+                        return self.ANSWERS[key]
+
+                    with patch.object(bank, "launch", AsyncMock(return_value=state)), \
+                            patch.object(bank, "fetch_json", fetch):
+                        read = self.client.accounts(bank.encode_session(brand, jar))
+                        if expired:
+                            with self.assertRaises(HTTPException) as caught:
+                                run(read)
+                            self.assertEqual(caught.exception.detail, "SESSION_EXPIRED")
+                        else:
+                            result = run(read)
+                            self.assertEqual(set(result), {"sessionState", "collectionError"})
+                            self.assertEqual(result["collectionError"], "PORTFOLIO_INCOMPLETE")
+                            self.assertEqual(bank.decode_session(result["sessionState"]),
+                                             (brand, [dict(jar[0], value="updated")]))
+
     def test_closed_browser_keeps_the_last_verified_jar_with_a_complete_snapshot(self):
         state = state_for(FakePage(SECURE))
         state["page"].goto = AsyncMock()
