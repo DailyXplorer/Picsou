@@ -17,6 +17,7 @@ column	account	created_at	timestamptz
 column	account	currency	varchar
 column	account	current_balance	numeric
 column	account	deleted_at	timestamp
+column	account	eb_savings_key	varchar
 column	account	external_account_id	varchar
 column	account	hidden	bool
 column	account	iban	varchar
@@ -576,6 +577,7 @@ column	recurring_series	price_changed_at	date
 column	recurring_series	status	recurring_status
 column	recurring_series	updated_at	timestamptz
 column	requisition	auth_link	text
+column	requisition	consent_valid_until	timestamptz
 column	requisition	created_at	timestamptz
 column	requisition	error_code	varchar
 column	requisition	id	int8

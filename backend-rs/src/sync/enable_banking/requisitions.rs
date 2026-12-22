@@ -41,6 +41,14 @@ pub struct Requisition {
     #[serde(skip)]
     pub oauth_state: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
+    pub consent_valid_until: Option<DateTime<Utc>>,
+}
+
+impl Requisition {
+    pub fn expired(&self, now: DateTime<Utc>) -> bool {
+        self.status == RequisitionStatus::Expired
+            || self.consent_valid_until.is_some_and(|end| end <= now)
+    }
 }
 
 pub struct NewRequisition<'a> {
@@ -54,7 +62,7 @@ pub struct NewRequisition<'a> {
 }
 
 const COLUMNS: &str = "id, member_id, requisition_id, institution_id, institution_name, logo_url, \
-    logo_backfill_attempted_at, status, error_code, auth_link, oauth_state, last_synced_at, created_at, updated_at";
+    logo_backfill_attempted_at, status, error_code, auth_link, oauth_state, last_synced_at, consent_valid_until, created_at, updated_at";
 
 pub fn not_found() -> AppError {
     AppError::NotFound("Requisition not found".to_owned())
@@ -187,7 +195,7 @@ pub async fn save<'e>(
     db::query(
         "UPDATE requisition SET requisition_id = $2, institution_id = $3, institution_name = $4, logo_url = $5, \
          logo_backfill_attempted_at = $6, status = $7, error_code = $8, auth_link = $9, oauth_state = $10, \
-         last_synced_at = $11, updated_at = $12 WHERE id = $1",
+         last_synced_at = $11, updated_at = $12, consent_valid_until = $13 WHERE id = $1 AND member_id = $14",
     )
     .bind(r.id)
     .bind(&r.requisition_id)
@@ -201,6 +209,8 @@ pub async fn save<'e>(
     .bind(&r.oauth_state)
     .bind(r.last_synced_at)
     .bind(now)
+    .bind(r.consent_valid_until)
+    .bind(r.member_id)
     .execute(db)
     .await?;
     Ok(())
@@ -236,6 +246,25 @@ pub async fn checkpoint_session<'e>(
     if updated.rows_affected() == 0 {
         return Err(not_found());
     }
+    Ok(())
+}
+
+/// An in-flight check can finish after a reconnect. Only end the session we actually read.
+pub async fn mark_expired<'e>(
+    db: impl DbExec<'e>,
+    r: &Requisition,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    db::query(
+        "UPDATE requisition SET status = 'EXPIRED', error_code = NULL, updated_at = $4 \
+         WHERE id = $1 AND member_id = $2 AND requisition_id = $3 AND status <> 'EXPIRED'",
+    )
+    .bind(r.id)
+    .bind(r.member_id)
+    .bind(&r.requisition_id)
+    .bind(now)
+    .execute(db)
+    .await?;
     Ok(())
 }
 

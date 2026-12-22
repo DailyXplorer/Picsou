@@ -1467,6 +1467,7 @@
       "wiseJarsOpen": "Wise Jars öffnen",
       "proDescription": "Geschäftskonten",
       "add": "Bank hinzufügen",
+      "consentUntil": "Zugriff erlaubt bis {{date}}",
       "noAccountsShort": "Die Bank hat kein Konto mit Picsou geteilt. Verbinden Sie sich erneut und wählen Sie auf der Seite Ihrer Bank die Konten aus, die geteilt werden sollen."
     },
     "tr": {
