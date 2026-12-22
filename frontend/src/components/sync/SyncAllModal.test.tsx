@@ -1624,6 +1624,22 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
     expect(apiPost).not.toHaveBeenCalledWith('/sync/11/retry')
   })
 
+  it('switches to reconnect when the provider revokes consent during a sync', async () => {
+    banksFixture = [{ ...NO_ACCOUNTS_BANK, status: 'LINKED', errorCode: null }]
+    apiPost.mockImplementationOnce(() => {
+      banksFixture = [{ ...NO_ACCOUNTS_BANK, status: 'EXPIRED', errorCode: null }]
+      return Promise.reject({ response: { status: 422, data: {
+        code: 'ENABLE_BANKING_SESSION_EXPIRED', detail: 'raw backend message',
+      } } })
+    })
+    renderModal()
+    const row = within((await screen.findByText('Test Bank')).closest('li') as HTMLElement)
+    fireEvent.click(row.getByRole('button', { name: 'sync.all.syncOne' }))
+    expect(await row.findByRole('button', { name: 'sync.banks.reconnect' })).toBeInTheDocument()
+    expect(row.queryByText('raw backend message')).not.toBeInTheDocument()
+    expect(row.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it('does not duplicate the no-accounts message when a retry transitions a FAILED row to NO_ACCOUNTS', async () => {
     banksFixture = [{ ...NO_ACCOUNTS_BANK, errorCode: null }]
     apiPost.mockImplementation((url: string) => {

@@ -302,6 +302,8 @@ sessions/credentials as the documented side effect of deleting a connection's la
   session. The status tool lists typed bank connectors in member sync order.
 - **Status follows the import plan.** `get_sync_status` lists connections in
   scheduled order. The Enable Banking retry shares the original connections.
+  Once a recorded consent deadline passes, the connection reports
+  `NEEDS_REAUTH` even before the next scheduled read.
   A pending Louve Invest consent without a grant and a Revolut WebView marker
   before the first successful import both report `NOT_CONNECTED`.
   A revoked Louve grant reports `NEEDS_REAUTH` with the last successful import time.
