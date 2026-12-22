@@ -274,6 +274,17 @@ async fn panicking_source_returns_generic_failure_and_does_not_stop_next_sources
     assert_eq!(results[0].status, SyncStatus::Failed);
     assert_eq!(results[0].message, "Unexpected sync error");
     assert!(!results[0].message.contains("connector-secret-token-123"));
+    let events = app
+        .login_admin()
+        .await
+        .get("/api/sync/history")
+        .send()
+        .await
+        .json();
+    assert_eq!(events[0]["source"], "bourso");
+    assert_eq!(events[0]["kind"], "failed");
+    assert_eq!(events[0]["code"], "INTERNAL_ERROR");
+    assert!(!events.to_string().contains("connector-secret"));
     assert_eq!(results[1].source, "bourse-direct");
     assert_eq!(results[1].status, SyncStatus::Synced);
     assert_eq!(results[2].source, "amundi");
@@ -462,4 +473,40 @@ async fn a_failing_history_sweep_never_fails_the_sync() {
         SyncStatus::Synced,
         "a failed history sweep is logged and never changes the sync result"
     );
+}
+
+#[tokio::test]
+async fn manual_sync_uses_the_schedule_and_its_reauthentication_policy() {
+    let app = TestApp::with_admin().await;
+    let plan = app
+        .login_admin()
+        .await
+        .get("/api/sync/plan")
+        .send()
+        .await
+        .json();
+    let steps = plan.as_array().unwrap();
+    let sources: Vec<_> = steps
+        .iter()
+        .map(|step| step["source"].as_str().unwrap())
+        .collect();
+    let expected: Vec<_> = CANONICAL_ORDER
+        .iter()
+        .copied()
+        .filter(|id| !matches!(*id, "enable-banking-retry" | "finary"))
+        .collect();
+    assert_eq!(sources, expected);
+    assert_eq!(sources.len(), sources.iter().collect::<BTreeSet<_>>().len());
+    for step in steps {
+        let codes = step["signInCodes"].as_array().unwrap();
+        assert!(!codes.contains(&json!("UPSTREAM_UNAVAILABLE")));
+        let required = match step["source"].as_str().unwrap() {
+            "enable-banking" => "ENABLE_BANKING_SESSION_EXPIRED",
+            "revolut" => "LOCAL_SESSION_MISSING",
+            "yomoni" => "REAUTH_REQUIRED",
+            "wallets" | "crypto-exchanges" => continue,
+            _ => "SESSION_EXPIRED",
+        };
+        assert!(codes.contains(&json!(required)), "{step}");
+    }
 }

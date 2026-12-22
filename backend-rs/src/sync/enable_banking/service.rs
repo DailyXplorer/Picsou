@@ -2,6 +2,10 @@
 
 use crate::db::AsDbHandle;
 use crate::db::DbHandle;
+use crate::sync::{
+    history::{self, Event, Stage},
+    member_sync::Source,
+};
 use serde::Serialize;
 
 use super::balances::AccountData;
@@ -173,6 +177,14 @@ async fn complete_connection_inner(
                 state.clock.now(),
             )
             .await?;
+            if let Some(code) = persisted_code {
+                report(
+                    state,
+                    requisition.member_id,
+                    Event::Failed(Stage::Collection, Some(code)),
+                )
+                .await;
+            }
             match e {
                 EbError::Sync(sync) => Err(EbError::Sync(sync)),
                 EbError::Other(cause) => {
@@ -229,6 +241,7 @@ async fn link_session(
     requisition.last_synced_at = Some(now);
     requisitions::save(&mut tx, &requisition, now).await?;
     tx.commit().await?;
+    report(state, requisition.member_id, Event::Synced).await;
     detect_recurring(state, requisition.member_id).await;
     back_propagate_history(state, requisition.member_id).await;
     tracing::info!(
@@ -263,9 +276,15 @@ pub async fn all_requisitions(state: &AppState, member_id: i64) -> AppResult<Vec
     Ok(rows)
 }
 
+async fn report(state: &AppState, member: i64, event: Event<'_>) {
+    history::record(state, member, Source::EnableBanking, None, event).await;
+}
+
 /// All entry points honour the same deadline. A missing date never invents
 /// an expiry, and a temporary outage leaves the last known deadline intact.
 async fn read_consent(state: &AppState, req: &mut Requisition) -> Result<FetchedBalances, EbError> {
+    // A member can link multiple banks through one provider. No institution
+    // name, consent identifier or inferred common sign-in belongs in history.
     let mut result = if req.expired(state.clock.now()) {
         Err(EbError::expired())
     } else {
@@ -293,6 +312,13 @@ async fn read_consent(state: &AppState, req: &mut Requisition) -> Result<Fetched
             requisitions::mark_expired(&state.db, req, state.clock.now()).await?;
         }
         _ => {}
+    }
+    if let Err(failure) = &result {
+        let code = match failure {
+            EbError::Sync(e) => e.code,
+            EbError::Other(_) => None,
+        };
+        report(state, req.member_id, Event::Failed(Stage::Read, code)).await;
     }
     result
 }
@@ -342,6 +368,12 @@ async fn retry_sync_inner(
                 req.id,
                 req.institution_name.as_deref().unwrap_or("null")
             );
+            report(
+                state,
+                member_id,
+                Event::Failed(Stage::Collection, Some(error::NO_ACCOUNTS)),
+            )
+            .await;
             return Err(EbError::no_accounts());
         }
         FetchedBalances::Pending
@@ -363,6 +395,7 @@ async fn retry_sync_inner(
     req.last_synced_at = Some(now);
     requisitions::save(&mut tx, &req, now).await?;
     tx.commit().await?;
+    report(state, req.member_id, Event::Synced).await;
     detect_recurring(state, member_id).await;
     back_propagate_history(state, member_id).await;
     tracing::info!(
@@ -448,6 +481,12 @@ async fn current_consents(
     for row in rows {
         if row.expired(now) {
             requisitions::mark_expired(&state.db, &row, now).await?;
+            report(
+                state,
+                row.member_id,
+                Event::Failed(Stage::Session, Some(error::EXPIRED)),
+            )
+            .await;
         } else {
             current.push(row);
         }
@@ -575,6 +614,7 @@ async fn resync_one_inner(state: &AppState, req: &mut Requisition) -> Result<(),
     req.last_synced_at = Some(now);
     requisitions::save(&mut tx, req, now).await?;
     tx.commit().await?;
+    report(state, req.member_id, Event::Synced).await;
     detect_recurring(state, req.member_id).await;
     tracing::info!(
         "Auto-resync OK for {}: {} accounts",
@@ -697,6 +737,7 @@ async fn resync_latest(
     req.last_synced_at = Some(now);
     requisitions::save(&mut tx, &req, now).await?;
     tx.commit().await?;
+    report(state, req.member_id, Event::Synced).await;
     detect_recurring(state, member_id).await;
     back_propagate_history(state, member_id).await;
     tracing::info!(

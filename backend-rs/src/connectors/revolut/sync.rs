@@ -33,6 +33,7 @@ use crate::ledger::sidecar_import;
 use crate::ledger::sync_values::clean;
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::sync::history::{self, Event, Stage};
+use crate::sync::member_sync::Connector;
 
 const PROVIDER: &str = "Revolut";
 const SOURCE: &str = "revolut";
@@ -310,7 +311,7 @@ async fn quick_sync(
             .filter(|c: &Credentials| !c.phone.trim().is_empty() && !c.passcode.trim().is_empty())
             .ok_or_else(no_login)?;
         let data = adapter::sync(state, member_id, Access::AfterExpiry(&credentials)).await?;
-        history::record(state, member_id, SOURCE, None, Event::Renewed).await;
+        history::record(state, member_id, Connector::Revolut, None, Event::Renewed).await;
         Ok(Some(data))
     })
     .await
@@ -340,7 +341,7 @@ pub(super) async fn discover(
             None => quick_sync(state, member_id, generation).await?,
         };
         if credentials.is_some() {
-            history::record(state, member_id, SOURCE, None, Event::SignedIn).await;
+            history::record(state, member_id, Connector::Revolut, None, Event::SignedIn).await;
         }
         let preview = build_preview(state, &harvested, member_id).await?;
         Ok::<_, JobError>((harvested, preview, credentials))
@@ -369,7 +370,7 @@ pub(super) async fn discover(
             history::record(
                 state,
                 member_id,
-                SOURCE,
+                Connector::Revolut,
                 None,
                 Event::Failed(Stage::Read, None),
             )
@@ -450,7 +451,7 @@ async fn record_failure(state: &AppState, member_id: i64, step: Stage, error: &S
     history::record(
         state,
         member_id,
-        SOURCE,
+        Connector::Revolut,
         None,
         Event::Failed(step, Some(code)),
     )
@@ -533,7 +534,7 @@ pub async fn confirm_sync(
     }
     tx.commit().await?;
     drop(write);
-    history::record(state, member_id, SOURCE, None, Event::Synced).await;
+    history::record(state, member_id, Connector::Revolut, None, Event::Synced).await;
     crate::ledger::transfers::after_import(
         &state.db,
         &*state.ledger.dividends,
@@ -1089,7 +1090,8 @@ pub async fn poll_webview_status(
                         .filter(|_| current.remember_session);
                     ensure_session_row(state, &mut tx.as_handle(), member_id, session).await?;
                     tx.commit().await?;
-                    history::record(state, member_id, SOURCE, None, Event::SignedIn).await;
+                    history::record(state, member_id, Connector::Revolut, None, Event::SignedIn)
+                        .await;
                     true
                 }
             };
@@ -1238,7 +1240,7 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
     let mut stage = Stage::Read;
     match unattended_sync(state, member_id, &session, &mut stage).await {
         Ok(()) => {
-            history::record(state, member_id, SOURCE, None, Event::Synced).await;
+            history::record(state, member_id, Connector::Revolut, None, Event::Synced).await;
             result(SyncStatus::Synced, "")
         }
         Err(JobError::Sync(error)) => {
@@ -1250,7 +1252,14 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
             SourceSyncResult::from_sync_exception(SOURCE, error.code(), Some(&error.message))
         }
         Err(other) => {
-            history::record(state, member_id, SOURCE, None, Event::Failed(stage, None)).await;
+            history::record(
+                state,
+                member_id,
+                Connector::Revolut,
+                None,
+                Event::Failed(stage, None),
+            )
+            .await;
             tracing::error!(
                 "Revolut scheduled sync failed unexpectedly for member {member_id}: {other}"
             );

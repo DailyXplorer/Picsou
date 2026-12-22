@@ -45,6 +45,7 @@ const FRAMEWORK_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/revolut/webview/status/{}"),
     ("POST", "/api/revolut/webview/cancel/{}"),
     // Additive Rust endpoints (not in Java).
+    ("GET", "/api/sync/plan"),
     ("GET", "/api/sync/history"),
     ("DELETE", "/api/sync/history"),
     ("POST", "/api/admin/settings/ai/models"),

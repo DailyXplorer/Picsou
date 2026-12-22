@@ -39,6 +39,7 @@ use crate::ledger::valuation::{self, SnapshotContext};
 use crate::ledger::{holdings, members};
 use crate::routes::Routes;
 use crate::sync::history::{self, Event, Stage};
+use crate::sync::member_sync::Connector;
 
 const EXTERNAL_ACCOUNT_ID: &str = "degiro-portfolio";
 const PROVIDER: &str = "DEGIRO";
@@ -343,7 +344,14 @@ async fn store_session_and_sync(
         .await?;
         tx.commit().await?;
     }
-    history::record(state, member_id, "degiro", Some(now), Event::SignedIn).await;
+    history::record(
+        state,
+        member_id,
+        Connector::Degiro,
+        Some(now),
+        Event::SignedIn,
+    )
+    .await;
     tracing::info!("DEGIRO session stored for member {member_id}");
 
     // Run sidecar portfolio fetch, FX prefetch, and ISIN resolution completely outside any DB
@@ -389,7 +397,7 @@ async fn store_session_and_sync(
                 history::record(
                     state,
                     member_id,
-                    "degiro",
+                    Connector::Degiro,
                     None,
                     Event::Failed(Stage::Session, Some("SESSION_EXPIRED")),
                 )
@@ -400,7 +408,7 @@ async fn store_session_and_sync(
             history::record(
                 state,
                 member_id,
-                "degiro",
+                Connector::Degiro,
                 None,
                 Event::Failed(Stage::Read, e.code()),
             )
@@ -435,7 +443,7 @@ async fn commit_portfolio(
     }
     let account = upsert_account(state, &mut tx.as_handle(), resolved, member_id).await?;
     tx.commit().await?;
-    history::record(state, member_id, "degiro", None, Event::Synced).await;
+    history::record(state, member_id, Connector::Degiro, None, Event::Synced).await;
     Ok(Some(account))
 }
 
@@ -469,7 +477,7 @@ async fn refresh(state: &AppState, member_id: i64, stored: DegiroSession) -> App
                 history::record(
                     state,
                     member_id,
-                    "degiro",
+                    Connector::Degiro,
                     None,
                     Event::Failed(Stage::Session, Some("SESSION_EXPIRED")),
                 )
@@ -483,7 +491,7 @@ async fn refresh(state: &AppState, member_id: i64, stored: DegiroSession) -> App
             history::record(
                 state,
                 member_id,
-                "degiro",
+                Connector::Degiro,
                 None,
                 Event::Failed(Stage::Read, e.code()),
             )
@@ -720,7 +728,7 @@ async fn resolve_portfolio(
         history::record(
             state,
             member_id,
-            "degiro",
+            Connector::Degiro,
             None,
             Event::Failed(Stage::Import, None),
         )

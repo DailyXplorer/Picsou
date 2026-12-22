@@ -20,6 +20,7 @@ use crate::routes::Routes;
 
 pub fn register(routes: &mut Routes) {
     routes
+        .get("/api/sync/plan", member_sync::manual_plan)
         .get("/api/sync/history", history::list)
         .delete("/api/sync/history", history::clear);
     enable_banking::register(routes);

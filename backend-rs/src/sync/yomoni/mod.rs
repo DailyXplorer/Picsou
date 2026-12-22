@@ -22,6 +22,10 @@ use crate::ledger::model::{AccountType, HoldingDraft, YOMONI_LIFE_EXTERNAL_ID_PR
 use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
 use crate::ledger::{holdings, members, snapshots};
 use crate::routes::Routes;
+use crate::sync::{
+    history::{self, Event},
+    member_sync::Source,
+};
 
 use client::{AuthFlow, CODE_REAUTH_REQUIRED, Snapshot};
 
@@ -238,6 +242,8 @@ async fn finish_connect(
     let portfolio = client::fetch(&state.sync.yomoni.http, api_url, &tokens.id_token).await?;
     let encrypted = state.crypto.encrypt(&refresh)?;
     let contracts = commit_connect(state, member_id, attempt, &encrypted, &portfolio).await?;
+    history::record(state, member_id, Source::Yomoni, None, Event::SignedIn).await;
+    history::record(state, member_id, Source::Yomoni, None, Event::Synced).await;
     tracing::info!(
         "Yomoni connected for member {}: {} contract(s) synced",
         member_id,
@@ -323,7 +329,17 @@ async fn resync(state: &AppState, member_id: i64) -> AppResult<usize> {
         )
         .await?;
     }
-    result
+    history::imported(
+        state,
+        member_id,
+        Source::Yomoni,
+        result,
+        |error| match error {
+            AppError::Coded { code, .. } => Some(code.as_str()),
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn refresh_and_import(
@@ -372,6 +388,7 @@ async fn refresh_and_import(
         // Both failure reporting and import must now target this revision.
         current.revision = revision;
         current.refresh_token = encrypted;
+        history::record(state, member_id, Source::Yomoni, None, Event::Renewed).await;
     }
     let portfolio = client::fetch(
         &state.sync.yomoni.http,

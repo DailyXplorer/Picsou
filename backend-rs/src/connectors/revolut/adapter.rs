@@ -193,7 +193,8 @@ pub async fn sync(
             desktop::replace(state, member_id, row, Some(next)).await?;
             if row.webview_session_enc.is_some() && body["sessionState"].as_str() != Some(next) {
                 use crate::sync::history::{self, Event};
-                history::record(state, member_id, "revolut", None, Event::Renewed).await;
+                use crate::sync::member_sync::Connector;
+                history::record(state, member_id, Connector::Revolut, None, Event::Renewed).await;
             }
         }
         // The desktop bridge can confirm a refresh even when the subsequent

@@ -15,8 +15,45 @@ use futures::FutureExt;
 use super::{enable_banking, exchanges, finary, ibkr, louve, simplefin, wallets, wise, yomoni};
 use crate::AppState;
 use crate::ledger::reconstruct;
-use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
+use crate::ledger::sidecar::{SidecarErrorCode, SourceSyncResult, SyncStatus};
 use crate::ledger::transfers;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManualStep {
+    source: &'static str,
+    sign_in_codes: Vec<&'static str>,
+}
+
+/// The UI can start existing manual routes in plan order without learning
+/// scheduler-only privileges or collecting account identifiers here. The
+/// adapters still enforce member scope, rate limits and interactive challenges.
+pub(crate) async fn manual_plan(_auth: crate::auth::Auth) -> axum::Json<Vec<ManualStep>> {
+    let mut steps = Vec::new();
+    for &(source, _) in PLAN {
+        // The retry pass is internal. Finary requires a separate user preview.
+        if matches!(source, Source::EnableBankingRetry | Source::Finary) {
+            continue;
+        }
+        let source = source.id();
+        let sign_in_codes = SidecarErrorCode::ALL
+            .iter()
+            .map(|code| code.as_str())
+            .chain([
+                "LOCAL_SESSION_MISSING",
+                "REAUTH_REQUIRED",
+                "ENABLE_BANKING_NO_ACCOUNTS",
+                "ENABLE_BANKING_SESSION_EXPIRED",
+            ])
+            .filter(|code| SourceSyncResult::requires_sign_in(source, Some(code), None))
+            .collect();
+        steps.push(ManualStep {
+            source,
+            sign_in_codes,
+        });
+    }
+    axum::Json(steps)
+}
 
 /// Each connector decides whether the saved session can run without user input.
 #[async_trait]
@@ -65,6 +102,37 @@ impl SidecarSources for NoSidecarSessions {
             SyncStatus::SkippedNotConnected,
             "No active session",
         )
+    }
+}
+
+/// A stored API connection can run without a browser. Do not send an
+/// explicitly refused token again in the background. ERROR alone is not a
+/// refusal and a member can still deliberately retry through the manual API.
+pub(crate) async fn sync_stored<C, T, E, F>(
+    source: Source,
+    connection: sqlx::Result<Option<C>>,
+    status: impl FnOnce(&C) -> &str,
+    run: impl FnOnce(C) -> F,
+    code: impl FnOnce(&E) -> Option<&str>,
+) -> SourceSyncResult
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let id = source.id();
+    let stored = match connection {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return result(id, SyncStatus::SkippedNotConnected, "No connection"),
+        Err(_) => {
+            tracing::error!("Could not load {id} connection");
+            return result(id, SyncStatus::Failed, "Unexpected sync error");
+        }
+    };
+    if status(&stored) == "REAUTH_REQUIRED" {
+        return result(id, SyncStatus::NeedsReauth, "Reauthentication required");
+    }
+    match run(stored).await {
+        Ok(_) => result(id, SyncStatus::Synced, ""),
+        Err(error) => SourceSyncResult::from_sync_exception(id, code(&error), None),
     }
 }
 
@@ -136,6 +204,17 @@ async fn execute_source(state: &AppState, source: Source, member_id: i64) -> Sou
     match run.await {
         Ok(result) => result,
         Err(_) => {
+            // The common boundary also catches adapters that fail before
+            // returning a typed result. Never retain the panic payload.
+            use super::history::{self, Event, Stage};
+            history::record(
+                state,
+                member_id,
+                source,
+                None,
+                Event::Failed(Stage::Read, Some("INTERNAL_ERROR")),
+            )
+            .await;
             let source = source.id();
             tracing::error!("{source} sync failed unexpectedly for member {member_id}");
             result(source, SyncStatus::Failed, "Unexpected sync error")

@@ -551,10 +551,17 @@ async fn a_failed_sync_marks_the_connection_and_the_reporting_entry_point_classi
         client.get("/api/wise/status").send().await.json()["status"],
         "REAUTH_REQUIRED"
     );
+    let calls = wise.server.received_requests().await.unwrap().len();
     let reported = wise::resync_reporting(&wise.app.state, member_id).await;
+    assert_eq!(wise.server.received_requests().await.unwrap().len(), calls);
     assert_eq!(reported.source, "wise");
     assert_eq!(reported.status, SyncStatus::NeedsReauth);
     assert_eq!(reported.message, "Reauthentication required");
+    let events = client.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["source"], "wise");
+    assert_eq!(events[0]["kind"], "failed");
+    assert_eq!(events[0]["stage"], "session");
+    assert_eq!(events[0]["needsReauth"], true);
 
     wise.server.reset().await;
     wise.answer("/v2/profiles", 429, "").await;
@@ -577,6 +584,11 @@ async fn a_failed_sync_marks_the_connection_and_the_reporting_entry_point_classi
     assert_eq!(wise.status(member_id).await, "CONNECTED");
 
     let (other, _) = wise.member("bob").await;
+    let events = client.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["kind"], "synced");
+    assert_eq!(events[1]["kind"], "failed");
+    assert_eq!(events[1]["needsReauth"], false);
+    assert_eq!(events[2]["needsReauth"], false);
     let skipped = wise::resync_reporting(&wise.app.state, other).await;
     assert_eq!(
         (skipped.status, skipped.message.as_str()),

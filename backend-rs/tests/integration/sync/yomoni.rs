@@ -405,6 +405,11 @@ async fn revoked_or_unreadable_refresh_token_marks_reauth_required_and_skips_fur
     let calls_before = y.cognito.received_requests().await.unwrap().len();
     let reported = yomoni::resync_reporting(&y.app.state, member_id).await;
     assert_eq!(reported.status, SyncStatus::NeedsReauth);
+    let events = client.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["source"], "yomoni");
+    assert_eq!(events[0]["kind"], "failed");
+    assert_eq!(events[0]["stage"], "session");
+    assert_eq!(events[0]["needsReauth"], true);
     assert_eq!(
         y.cognito.received_requests().await.unwrap().len(),
         calls_before
@@ -458,6 +463,13 @@ async fn rotation_survives_an_incomplete_read_and_is_used_by_the_next_scheduled_
     assert!(!after.to_string().contains("refresh-2"));
     let (encrypted, revision, _) = y.connection_row(member_id).await.unwrap();
     assert_eq!(y.app.state.crypto.decrypt(&encrypted).unwrap(), "refresh-2");
+    let events = client.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["code"], "PORTFOLIO_INCOMPLETE");
+    assert_eq!(events[0]["stage"], "collection");
+    assert_eq!(events[1]["kind"], "renewed");
+    assert_eq!(events[2]["kind"], "synced");
+    assert_eq!(events[3]["kind"], "signedIn");
+    assert!(!events.to_string().contains("refresh-2"));
     assert_ne!(revision, original.1);
     assert_eq!(y.cognito.received_requests().await.unwrap().len(), 1);
 

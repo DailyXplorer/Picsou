@@ -1110,23 +1110,38 @@ pub struct SourceSyncResult {
 }
 
 impl SourceSyncResult {
-    /// Classifies a failed sync of `source` from the SyncException's `code` and `message`,
-    /// recognizing only provider-defined authentication or session signals. The provider message
-    /// never reaches the result.
-    pub fn from_sync_exception(source: &str, code: Option<&str>, message: Option<&str>) -> Self {
-        let needs_reauth = match source {
+    /// One policy for daily runs, manual imports and history. Only the two
+    /// legacy adapters still need the exact uncoded response.
+    pub(crate) fn requires_sign_in(
+        source: &str,
+        code: Option<&str>,
+        message: Option<&str>,
+    ) -> bool {
+        match source {
             "trade-republic" if code.is_none() => message == Some("AUTHENTICATION_ERROR"),
             "revolut" => {
                 matches!(code, Some("SESSION_EXPIRED" | "LOCAL_SESSION_MISSING"))
                     || (code.is_none() && message == Some("SESSION_EXPIRED"))
             }
             "louve" => matches!(code, Some("SESSION_EXPIRED" | "INVALID_SESSION_STATE")),
-            "ibkr" | "simplefin" | "wise" => code == Some("SESSION_EXPIRED"),
+            "yomoni" => code == Some("REAUTH_REQUIRED"),
+            "enable-banking" => matches!(
+                code,
+                Some("ENABLE_BANKING_SESSION_EXPIRED" | "ENABLE_BANKING_NO_ACCOUNTS")
+            ),
+            "degiro" | "ibkr" | "simplefin" | "wise" => code == Some("SESSION_EXPIRED"),
             _ => SidecarBank::from_source(source).is_some_and(|bank| {
                 bank.parse(code)
                     .is_some_and(|error| bank.needs_reauth(error))
             }),
-        };
+        }
+    }
+
+    /// Classifies a failed sync of `source` from the SyncException's `code` and `message`,
+    /// recognizing only provider-defined authentication or session signals. The provider message
+    /// never reaches the result.
+    pub fn from_sync_exception(source: &str, code: Option<&str>, message: Option<&str>) -> Self {
+        let needs_reauth = Self::requires_sign_in(source, code, message);
         let (status, message) = if needs_reauth {
             (SyncStatus::NeedsReauth, "Reauthentication required")
         } else {

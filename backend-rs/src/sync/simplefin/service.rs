@@ -5,6 +5,10 @@ use std::collections::{HashMap, HashSet};
 
 use crate::db::AsDbHandle;
 use crate::db::DbHandle;
+use crate::sync::{
+    history::{self, Event},
+    member_sync::Source,
+};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use rust_decimal::Decimal;
 
@@ -21,7 +25,7 @@ use crate::ledger::decimal::{HALF_UP, set_scale};
 use crate::ledger::holdings as holding_rows;
 use crate::ledger::model::{Account, AccountType, HoldingDraft};
 use crate::ledger::prices::{PriceNeeds, PriceRead};
-use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
+use crate::ledger::sidecar::SourceSyncResult;
 use crate::ledger::sync_values::{java_is_blank, java_trim};
 use crate::ledger::valuation::{self, SnapshotContext};
 
@@ -84,6 +88,7 @@ pub async fn connect(state: &AppState, setup_token: &str, member_id: i64) -> App
     let access_url = client::claim(&state.sync.simplefin, setup_token).await?;
     let encrypted = state.crypto.encrypt(&access_url)?;
     connection::save_access(&state.db, member_id, &encrypted, state.clock.now()).await?;
+    history::record(state, member_id, Source::SimpleFin, None, Event::SignedIn).await;
     tracing::info!("SimpleFIN access stored for member {member_id}");
     Ok(())
 }
@@ -139,46 +144,28 @@ pub async fn sync(state: &AppState, member_id: i64) -> AppResult<Vec<serde_json:
 
 /// The scheduler and Sync All entry point: reports failures instead of returning them.
 pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncResult {
-    let stored = match connection::find_by_member(&state.db, member_id).await {
-        Ok(Some(stored)) => stored,
-        Ok(None) => {
-            return SourceSyncResult {
-                source: SOURCE.to_owned(),
-                status: SyncStatus::SkippedNotConnected,
-                message: "No connection".to_owned(),
-            };
-        }
-        Err(error) => {
-            tracing::error!(
-                "SimpleFIN auto-sync hit an unexpected error for member {member_id}: {error}"
-            );
-            return SourceSyncResult {
-                source: SOURCE.to_owned(),
-                status: SyncStatus::Failed,
-                message: "Unexpected sync error".to_owned(),
-            };
-        }
-    };
-    match sync_with_connection(state, &stored, member_id).await {
-        Ok(_) => SourceSyncResult {
-            source: SOURCE.to_owned(),
-            status: SyncStatus::Synced,
-            message: String::new(),
-        },
-        Err(error) => {
-            tracing::warn!(
-                "SimpleFIN scheduled sync failed for member {member_id} (code={}): {}",
-                error.code.unwrap_or("null"),
-                error.message
-            );
-            SourceSyncResult::from_sync_exception(SOURCE, error.code, Some(&error.message))
-        }
-    }
+    crate::sync::member_sync::sync_stored(
+        Source::SimpleFin,
+        connection::find_by_member(&state.db, member_id).await,
+        |stored| &stored.status,
+        |stored| async move { sync_with_connection(state, &stored, member_id).await },
+        |e| e.code,
+    )
+    .await
 }
 
 /// Runs the sync in one transaction; on any failure it is rolled back and the connection is
 /// marked ERROR on its own, so the failure stays visible.
 async fn sync_with_connection(
+    state: &AppState,
+    stored: &Connection,
+    member_id: i64,
+) -> Result<Vec<serde_json::Value>, SyncError> {
+    let result = run_import(state, stored, member_id).await;
+    history::imported(state, member_id, Source::SimpleFin, result, |e| e.code).await
+}
+
+async fn run_import(
     state: &AppState,
     stored: &Connection,
     member_id: i64,

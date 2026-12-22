@@ -696,6 +696,11 @@ async fn a_revoked_grant_asks_for_a_new_consent_and_the_daily_run_stops_calling_
     let daily = louve::resync_reporting(&app.state, member).await;
     assert_eq!(daily.status, SyncStatus::NeedsReauth);
     assert_eq!(daily.message, "SESSION_EXPIRED");
+    let events = client.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["source"], "louve");
+    assert_eq!(events[0]["kind"], "failed");
+    assert_eq!(events[0]["stage"], "session");
+    assert_eq!(events[0]["needsReauth"], true);
 }
 
 #[tokio::test]

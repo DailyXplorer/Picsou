@@ -541,11 +541,18 @@ async fn an_expired_token_surfaces_ibkr_message_and_needs_reauth() {
     assert_eq!(body["code"], json!("SESSION_EXPIRED"));
     assert_eq!(f.status().await["status"], json!("REAUTH_REQUIRED"));
 
+    let calls = f.server.received_requests().await.unwrap().len();
     let result = ibkr::resync_reporting(&f.app.state, f.member_id).await;
+    assert_eq!(f.server.received_requests().await.unwrap().len(), calls);
     assert_eq!(result.source, "ibkr");
     assert_eq!(result.status, SyncStatus::NeedsReauth);
     assert_eq!(result.message, "Reauthentication required");
     assert_eq!(f.status().await["status"], json!("REAUTH_REQUIRED"));
+    let events = f.admin.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["source"], "ibkr");
+    assert_eq!(events[0]["kind"], "failed");
+    assert_eq!(events[0]["stage"], "session");
+    assert_eq!(events[0]["needsReauth"], true);
 
     // A new token clears it.
     f.connect().await;
