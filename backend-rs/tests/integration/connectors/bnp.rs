@@ -947,6 +947,80 @@ async fn verified_cookie_renewal_survives_failed_collection_for_both_brands() {
 }
 
 #[tokio::test]
+async fn a_month_of_renewals_keeps_one_passbook_until_the_bank_ends_access() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use picsou::sync::member_sync::resync_scheduled;
+
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (_, owner) = admin(&app).await;
+    // The simulated bank accepts yesterday's jar. A real bank may end
+    // access much earlier, and a scheduled run cannot sign the member in.
+    let jar = |day: i32| {
+        STANDARD.encode(
+            json!({"v":2,"brand":"bnp","cookies":[{"name":"S","domain":"mabanque.bnpparibas",
+                "path":"/","value":format!("daily-{day}")}]})
+            .to_string(),
+        )
+    };
+    store_session(&app, BANK, owner, &jar(0)).await;
+    let mut previous = 0;
+    let mut last_balance = 0;
+    for day in 1..=31 {
+        app.clock.advance(Duration::from_secs(86_400));
+        sidecar.reset().await;
+        let (status, response) = match day {
+            8 => (502, json!({"detail":"UPSTREAM_UNAVAILABLE"})),
+            12 => (
+                200,
+                json!({"sessionState":jar(day),"collectionError":"PORTFOLIO_INCOMPLETE"}),
+            ),
+            31 => (401, json!({"detail":"SESSION_EXPIRED"})),
+            _ => {
+                last_balance = day;
+                let amount = day.to_string();
+                let savings = acct("s1", "LIVRET_A", "Savings", &amount, None, None, vec![]);
+                (
+                    200,
+                    json!({"brand":"bnp","accounts":[savings],"sessionState":jar(day)}),
+                )
+            }
+        };
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/accounts"))
+            .and(wiremock::matchers::body_json(
+                json!({"sessionState":jar(previous)}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(response))
+            .expect(1)
+            .mount(&sidecar)
+            .await;
+        resync_scheduled(&app.state, owner).await;
+        settle(&app).await;
+        sidecar.verify().await;
+        assert_eq!(sidecar.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            balances(&app).await,
+            vec![("bnp_s1".into(), Decimal::from(last_balance))]
+        );
+        // A 502 leaves the jar untouched. The failed history on day 12
+        // still carries a verified rotation for the next scheduled read.
+        if day != 8 && day != 31 {
+            previous = day;
+        }
+    }
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM balance_snapshot").await,
+        28
+    );
+    sidecar.reset().await;
+    app.clock.advance(Duration::from_secs(86_400));
+    resync_scheduled(&app.state, owner).await;
+    settle(&app).await;
+    assert!(sidecar.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn inconclusive_checks_keep_the_original_session_for_the_next_import() {
     let sidecar = MockServer::start().await;
     let app = app_with_sidecar(URL, &sidecar).await;
