@@ -25,6 +25,7 @@ use crate::ledger::prices::PriceNeeds;
 use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SourceSyncResult};
 use crate::ledger::sync_values;
 use crate::ledger::valuation;
+use crate::sync::history::{self, Event, Stage};
 
 #[derive(Clone, Copy, Debug)]
 enum ImportMode {
@@ -50,6 +51,9 @@ pub struct SyncJob {
     pub member_id: i64,
     pub plain_state: String,
     mode: ImportMode,
+    fresh: bool,
+    // Preserve the most specific failing step the adapter can confirm.
+    stage: std::sync::OnceLock<Stage>,
 }
 
 impl SyncJob {
@@ -251,6 +255,19 @@ impl<S: SyncStrategy> SyncTemplate<S> {
             .await
             .map_err(|e| client.map_call_error(message, e))?;
         if !response.is_success() {
+            // The desktop bridge can tell a failed signed-in check from
+            // an interrupted account read. Legacy adapters omit this field.
+            if let Ok(body) = response.json::<serde_json::Value>() {
+                match body.get("syncStage").and_then(|v| v.as_str()) {
+                    Some("session") => {
+                        let _ = job.stage.set(Stage::Session);
+                    }
+                    Some("collection") => {
+                        let _ = job.stage.set(Stage::Collection);
+                    }
+                    _ => {}
+                }
+            }
             return Err(client
                 .map_status(message, &response, Some(SidecarErrorCode::SessionExpired))
                 .into());
@@ -312,6 +329,7 @@ impl<S: SyncStrategy> SyncTemplate<S> {
                 )
                 .ok_or_else(invalid)?;
             self.save_renewal(state, job, plain).await?;
+            let _ = job.stage.set(Stage::Collection);
             return Err(error(code, message).into());
         }
         Ok(())
@@ -342,6 +360,17 @@ impl<S: SyncStrategy> SyncTemplate<S> {
         current.update_session_state(encrypted, now);
         session::save(&mut tx, &current, now).await?;
         tx.commit().await?;
+        // Encryption is randomized. A replay of unchanged state isn't a renewal.
+        if plain != job.plain_state {
+            history::record(
+                state,
+                job.member_id,
+                self.bank.source(),
+                Some(current.created_at),
+                Event::Renewed,
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -397,6 +426,14 @@ impl<S: SyncStrategy> SyncTemplate<S> {
                 current.mark_failed(SidecarErrorCode::InvalidSessionState, now)?;
                 session::save(&mut tx, &current, now).await?;
                 tx.commit().await?;
+                history::record(
+                    state,
+                    member_id,
+                    self.bank.source(),
+                    Some(current.created_at),
+                    Event::Failed(Stage::Session, Some("INVALID_SESSION_STATE")),
+                )
+                .await;
                 tracing::warn!(
                     "Stored {label} session is unreadable (member={member_id}; type=CryptoError)"
                 );
@@ -419,6 +456,8 @@ impl<S: SyncStrategy> SyncTemplate<S> {
                 member_id,
                 plain_state,
                 mode,
+                fresh: false,
+                stage: Default::default(),
             },
         )?;
         Ok(current)
@@ -492,6 +531,8 @@ impl<S: SyncStrategy> SyncTemplate<S> {
             member_id,
             plain_state,
             mode: ImportMode::interactive(history),
+            fresh: true,
+            stage: Default::default(),
         })
     }
 
@@ -594,6 +635,7 @@ impl<S: SyncStrategy> SyncTemplate<S> {
         }
         let outcome = JobError::caught(async {
             let prepared = self.strategy.fetch(state, &job).await?;
+            let _ = job.stage.set(Stage::Import);
             if self.commit(state, &job, &prepared).await? {
                 tracing::info!(
                     "{label} sync completed (member={}; {})",
@@ -701,6 +743,16 @@ impl<S: SyncStrategy> SyncTemplate<S> {
         current.mark_running(now)?;
         session::save(&mut tx, &current, now).await?;
         tx.commit().await?;
+        if job.fresh {
+            history::record(
+                state,
+                job.member_id,
+                self.bank.source(),
+                Some(current.created_at),
+                Event::SignedIn,
+            )
+            .await;
+        }
         Ok(true)
     }
 
@@ -755,6 +807,14 @@ impl<S: SyncStrategy> SyncTemplate<S> {
         current.mark_successful(synced_at)?;
         session::save(&mut tx, &current, synced_at).await?;
         tx.commit().await?;
+        history::record(
+            state,
+            job.member_id,
+            self.bank.source(),
+            Some(current.created_at),
+            Event::Synced,
+        )
+        .await;
         Ok(true)
     }
 
@@ -793,6 +853,19 @@ impl<S: SyncStrategy> SyncTemplate<S> {
             current.mark_failed(code, now)?;
             session::save(&mut tx, &current, now).await?;
             tx.commit().await?;
+            let stage = if expected == SidecarSyncStatus::Queued {
+                Stage::Queue
+            } else {
+                job.stage.get().copied().unwrap_or(Stage::Read)
+            };
+            history::record(
+                state,
+                job.member_id,
+                self.bank.source(),
+                Some(current.created_at),
+                Event::Failed(stage, Some(code.as_str())),
+            )
+            .await;
             Ok::<_, JobError>(())
         }
         .await;

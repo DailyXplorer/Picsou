@@ -3,6 +3,7 @@
 pub mod enable_banking;
 pub mod exchanges;
 pub mod finary;
+pub(crate) mod history;
 pub mod ibkr;
 pub mod louve;
 pub mod member_sync;
@@ -18,6 +19,9 @@ use crate::db::Db;
 use crate::routes::Routes;
 
 pub fn register(routes: &mut Routes) {
+    routes
+        .get("/api/sync/history", history::list)
+        .delete("/api/sync/history", history::clear);
     enable_banking::register(routes);
     exchanges::register(routes);
     wallets::register(routes);

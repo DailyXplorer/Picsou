@@ -62,6 +62,8 @@ const V23_REVOLUT_WEBVIEW_SESSION: &str =
 const V24_ENABLE_BANKING_CONTINUITY: &str =
     include_str!("migrations/V24__enable_banking_continuity.sql");
 
+const V25_SYNC_HISTORY: &str = include_str!("migrations/V25__sync_history.sql");
+
 /// Metadata table tracking applied SQLite schema migrations.
 pub const HISTORY_TABLE: &str = "picsou_sqlite_migrations";
 
@@ -293,6 +295,13 @@ pub fn migrations() -> Vec<SqliteMigration> {
             description: "enable banking continuity",
             sql: V24_ENABLE_BANKING_CONTINUITY,
             checksum: sha256_checksum(V24_ENABLE_BANKING_CONTINUITY),
+            mode: MigrationMode::Transactional,
+        },
+        SqliteMigration {
+            version: "25",
+            description: "sync history",
+            sql: V25_SYNC_HISTORY,
+            checksum: sha256_checksum(V25_SYNC_HISTORY),
             mode: MigrationMode::Transactional,
         },
     ]

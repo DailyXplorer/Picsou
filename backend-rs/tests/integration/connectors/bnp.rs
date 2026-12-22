@@ -1018,6 +1018,77 @@ async fn a_month_of_renewals_keeps_one_passbook_until_the_bank_ends_access() {
     resync_scheduled(&app.state, owner).await;
     settle(&app).await;
     assert!(sidecar.received_requests().await.unwrap().is_empty());
+    let events = app
+        .login_admin()
+        .await
+        .get("/api/sync/history")
+        .send()
+        .await
+        .json();
+    let rows = events.as_array().unwrap();
+    assert_eq!(rows.len(), 30);
+    assert_eq!(rows[0]["code"], "SESSION_EXPIRED");
+    assert_eq!(rows[0]["needsReauth"], true);
+    assert!(
+        rows.windows(2)
+            .any(|p| p[0]["code"] == "PORTFOLIO_INCOMPLETE" && p[1]["kind"] == "renewed")
+    );
+}
+
+#[tokio::test]
+async fn sync_history_is_private_reports_the_failed_step_and_clears_without_disconnect() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, owner) = admin(&app).await;
+    let (other, _) = member(&app, "second-owner").await;
+    store_session(&app, BANK, owner, "synthetic-secret").await;
+    let path = "/api/sync/history";
+    let initial = client.get(path).send().await;
+    assert_eq!(initial.status, 200);
+    assert_eq!(initial.json(), json!([]));
+    let since = session_of(&app, BANK, owner).await.unwrap().created_at;
+    for (stage, expected) in [
+        ("session", "session"),
+        ("collection", "collection"),
+        ("synthetic-secret", "read"),
+    ] {
+        sidecar.reset().await;
+        fail(
+            &sidecar,
+            "/accounts",
+            502,
+            json!({
+                "detail":"UPSTREAM_UNAVAILABLE","syncStage":stage,"private":"synthetic-secret"
+            }),
+        )
+        .await;
+        sync(&app, &client).await;
+        let response = client.get(path).send().await;
+        assert!(!response.text().contains("synthetic-secret"));
+        let events = response.json();
+        assert_eq!(events[0]["source"], "bnp");
+        assert_eq!(events[0]["kind"], "failed");
+        assert_eq!(events[0]["stage"], expected);
+        assert_eq!(events[0]["needsReauth"], false);
+        assert_eq!(events[0]["code"], "UPSTREAM_UNAVAILABLE");
+        assert_eq!(events[0]["startedAt"], json!(since));
+    }
+    assert_eq!(other.get(path).send().await.json(), json!([]));
+    assert_eq!(other.delete(path).send().await.status, 204);
+    assert_eq!(
+        client
+            .get(path)
+            .send()
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(client.delete(path).send().await.status, 204);
+    assert_eq!(client.get(path).send().await.json(), json!([]));
+    assert!(session_of(&app, BANK, owner).await.unwrap().active);
 }
 
 #[tokio::test]

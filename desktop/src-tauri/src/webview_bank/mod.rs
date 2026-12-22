@@ -474,7 +474,13 @@ fn unauthorized_response() -> Response {
 }
 
 fn error_response(err: ApiError) -> Response {
-    (err.status, Json(json!({ "detail": err.detail }))).into_response()
+    // A fixed stage is enough to locate a BNP failure. Never forward a URL,
+    // a response body or transport text from the bank.
+    let mut body = json!({ "detail": err.detail });
+    if let Some(stage) = err.sync_stage {
+        body["syncStage"] = json!(stage);
+    }
+    (err.status, Json(body)).into_response()
 }
 
 fn revolut_error_response(err: ApiError) -> Response {

@@ -703,6 +703,14 @@ column	simplefin_connection	last_synced_at	timestamptz
 column	simplefin_connection	member_id	int8
 column	simplefin_connection	status	varchar
 column	simplefin_connection	updated_at	timestamptz
+column	sync_history	code	varchar
+column	sync_history	id	int8
+column	sync_history	kind	varchar
+column	sync_history	member_id	int8
+column	sync_history	occurred_at	timestamptz
+column	sync_history	source	varchar
+column	sync_history	stage	varchar
+column	sync_history	started_at	timestamptz
 column	transaction	account_id	int8
 column	transaction	ai_confidence	int4
 column	transaction	ai_suggested_category_id	int8
