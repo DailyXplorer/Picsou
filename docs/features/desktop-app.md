@@ -35,6 +35,12 @@ secrets, browser data, and the saved port. The first launch opens setup.
 Use synthetic data and leave the public app's database and sessions in place.
 Quit and reopen the alpha to check that its test account persists.
 
+The alpha has migrations that main does not have yet. When main takes their numbers, they move up,
+and a build made after that refuses the database of an older alpha. Quit the alpha, then run
+`python3 desktop/scripts/renumber_alpha_migrations.py` from the checkout the new build comes from,
+before its first launch. The script copies the database, then changes the numbers in its migration
+history. Add `--dry-run` to see the changes first.
+
 ### Windows (64-bit)
 
 1. Double-click the downloaded installer (`Picsou-Windows-x64.exe` from the README button, or `Picsou_<version>_x64-setup.exe` from the Releases page).
