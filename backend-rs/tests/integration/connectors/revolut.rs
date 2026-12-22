@@ -1019,9 +1019,28 @@ async fn desktop_restores_only_the_opted_in_session_and_rotates_it_after_a_resta
             .unwrap()
             .contains("synthetic-next")
     );
+    // A verified rotation can precede a failed collection. Retain the
+    // replacement without incrementing the successful import count.
     Mock::given(method("POST"))
         .and(path("/sync"))
         .and(body_partial_json(json!({"sessionState":"synthetic-next"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sessionState":"synthetic-after-failure", "collectionError":"UPSTREAM_UNAVAILABLE"
+        })))
+        .expect(1)
+        .mount(&bridge)
+        .await;
+    assert_eq!(
+        revolut::resync_reporting(&app.state, id).await.status,
+        SyncStatus::Failed
+    );
+    bridge.verify().await;
+    bridge.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .and(body_partial_json(
+            json!({"sessionState":"synthetic-after-failure"}),
+        ))
         .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error":"SESSION_EXPIRED"})))
         .expect(1)
         .mount(&bridge)
@@ -1038,6 +1057,23 @@ async fn desktop_restores_only_the_opted_in_session_and_rotates_it_after_a_resta
         .await,
         0
     );
+    let history = client.get("/api/sync/history").send().await;
+    assert_eq!(history.status, 200);
+    assert!(!history.text().contains("synthetic"));
+    let events = history.json();
+    assert_eq!(events[0]["source"], "revolut");
+    assert_eq!(events[0]["code"], "SESSION_EXPIRED");
+    assert_eq!(events[0]["needsReauth"], true);
+    assert_eq!(events[1]["stage"], "collection");
+    assert_eq!(events[1]["code"], "UPSTREAM_UNAVAILABLE");
+    assert_eq!(events[1]["needsReauth"], false);
+    assert_eq!(events[2]["kind"], "renewed");
+    assert_eq!(events[3]["kind"], "synced");
+    assert_eq!(events[4]["kind"], "renewed");
+    assert_eq!(events[5]["kind"], "synced");
+    assert_eq!(events[6]["kind"], "signedIn");
+    assert_eq!(events[0]["startedAt"], events[6]["at"]);
+    assert!(events[0]["startedAt"].is_string());
     assert_eq!(count(&app, "SELECT count(*) FROM account").await, 1);
     assert_eq!(
         client.delete("/api/revolut/session").send().await.status,

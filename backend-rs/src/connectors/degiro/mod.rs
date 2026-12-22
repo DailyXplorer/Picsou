@@ -38,6 +38,7 @@ use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::ledger::{holdings, members};
 use crate::routes::Routes;
+use crate::sync::history::{self, Event, Stage};
 
 const EXTERNAL_ACCOUNT_ID: &str = "degiro-portfolio";
 const PROVIDER: &str = "DEGIRO";
@@ -342,6 +343,7 @@ async fn store_session_and_sync(
         .await?;
         tx.commit().await?;
     }
+    history::record(state, member_id, "degiro", Some(now), Event::SignedIn).await;
     tracing::info!("DEGIRO session stored for member {member_id}");
 
     // Run sidecar portfolio fetch, FX prefetch, and ISIN resolution completely outside any DB
@@ -375,16 +377,34 @@ async fn store_session_and_sync(
             commit_portfolio(state, member_id, &encrypted, &resolved).await?;
         }
         Err(Failure::SessionExpired) => {
-            record_outcome(
+            if record_outcome(
                 &state.db,
                 member_id,
                 &encrypted,
                 ImportOutcome::Expired,
                 state.clock.now(),
             )
-            .await?;
+            .await?
+            {
+                history::record(
+                    state,
+                    member_id,
+                    "degiro",
+                    None,
+                    Event::Failed(Stage::Session, Some("SESSION_EXPIRED")),
+                )
+                .await;
+            }
         }
         Err(Failure::Sync(e)) => {
+            history::record(
+                state,
+                member_id,
+                "degiro",
+                None,
+                Event::Failed(Stage::Read, e.code()),
+            )
+            .await;
             tracing::warn!(
                 "DEGIRO initial sync after auth failed for member {member_id}: {}",
                 e.message
@@ -415,6 +435,7 @@ async fn commit_portfolio(
     }
     let account = upsert_account(state, &mut tx.as_handle(), resolved, member_id).await?;
     tx.commit().await?;
+    history::record(state, member_id, "degiro", None, Event::Synced).await;
     Ok(Some(account))
 }
 
@@ -445,12 +466,30 @@ async fn refresh(state: &AppState, member_id: i64, stored: DegiroSession) -> App
             )
             .await?
             {
+                history::record(
+                    state,
+                    member_id,
+                    "degiro",
+                    None,
+                    Event::Failed(Stage::Session, Some("SESSION_EXPIRED")),
+                )
+                .await;
                 Ok(Refresh::Expired)
             } else {
                 Ok(Refresh::Superseded)
             }
         }
-        Err(e) => Err(e.into()),
+        Err(Failure::Sync(e)) => {
+            history::record(
+                state,
+                member_id,
+                "degiro",
+                None,
+                Event::Failed(Stage::Read, e.code()),
+            )
+            .await;
+            Err(e.into())
+        }
     }
 }
 
@@ -670,6 +709,27 @@ struct ResolvedPortfolio {
 }
 
 async fn resolve_portfolio(
+    state: &AppState,
+    data: &Portfolio,
+    member_id: i64,
+) -> AppResult<ResolvedPortfolio> {
+    let result = prepare_portfolio(state, data, member_id).await;
+    if result.is_err() {
+        // The bank returned a portfolio. A missing FX rate during local
+        // valuation says nothing about whether the session is still valid.
+        history::record(
+            state,
+            member_id,
+            "degiro",
+            None,
+            Event::Failed(Stage::Import, None),
+        )
+        .await;
+    }
+    result
+}
+
+async fn prepare_portfolio(
     state: &AppState,
     data: &Portfolio,
     member_id: i64,

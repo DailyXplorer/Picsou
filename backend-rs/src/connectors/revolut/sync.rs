@@ -32,6 +32,7 @@ use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
 use crate::ledger::sidecar_import;
 use crate::ledger::sync_values::clean;
 use crate::ledger::valuation::{self, SnapshotContext};
+use crate::sync::history::{self, Event, Stage};
 
 const PROVIDER: &str = "Revolut";
 const SOURCE: &str = "revolut";
@@ -308,9 +309,9 @@ async fn quick_sync(
             .and_then(|plain| serde_json::from_str(&plain).ok())
             .filter(|c: &Credentials| !c.phone.trim().is_empty() && !c.passcode.trim().is_empty())
             .ok_or_else(no_login)?;
-        adapter::sync(state, member_id, Access::AfterExpiry(&credentials))
-            .await
-            .map(Some)
+        let data = adapter::sync(state, member_id, Access::AfterExpiry(&credentials)).await?;
+        history::record(state, member_id, SOURCE, None, Event::Renewed).await;
+        Ok(Some(data))
     })
     .await
 }
@@ -338,6 +339,9 @@ pub(super) async fn discover(
             Some(login) => adapter::sync(state, member_id, Access::Interactive(login)).await?,
             None => quick_sync(state, member_id, generation).await?,
         };
+        if credentials.is_some() {
+            history::record(state, member_id, SOURCE, None, Event::SignedIn).await;
+        }
         let preview = build_preview(state, &harvested, member_id).await?;
         Ok::<_, JobError>((harvested, preview, credentials))
     })
@@ -358,9 +362,18 @@ pub(super) async fn discover(
             );
         }
         Err(JobError::Sync(error)) => {
+            record_failure(state, member_id, Stage::Read, &error).await;
             progress.error(member_id, friendly(&error.message), error.code());
         }
         Err(other) => {
+            history::record(
+                state,
+                member_id,
+                SOURCE,
+                None,
+                Event::Failed(Stage::Read, None),
+            )
+            .await;
             tracing::warn!("Revolut discovery failed for member {member_id}: {other}");
             progress.error(member_id, GENERIC_FAILURE, None);
         }
@@ -419,6 +432,31 @@ async fn find_active_account(
 /// Persists the selected subset of the last discovery. Additive: an account left unselected is
 /// never deleted. `voluntary` (an explicit Add-account) lifts the soft-delete tombstone of each
 /// selected account; an auto-sync confirm leaves a deleted account deleted.
+async fn record_failure(state: &AppState, member_id: i64, step: Stage, error: &SyncError) {
+    // Older adapters return an uncoded message. Only a fixed code can be kept.
+    let code = error.code().unwrap_or(&error.message);
+    let step = match code {
+        "SESSION_EXPIRED" | "LOCAL_SESSION_MISSING" | "HUMAN_VERIFICATION_REQUIRED" => {
+            Stage::Session
+        }
+        "PORTFOLIO_INCOMPLETE" => Stage::Collection,
+        "UPSTREAM_UNAVAILABLE" | "UPSTREAM_FORMAT_CHANGED" | "INVALID_DATA"
+            if error.message == GENERIC_FAILURE =>
+        {
+            Stage::Collection
+        }
+        _ => step,
+    };
+    history::record(
+        state,
+        member_id,
+        SOURCE,
+        None,
+        Event::Failed(step, Some(code)),
+    )
+    .await;
+}
+
 pub async fn confirm_sync(
     state: &AppState,
     member_id: i64,
@@ -495,6 +533,7 @@ pub async fn confirm_sync(
     }
     tx.commit().await?;
     drop(write);
+    history::record(state, member_id, SOURCE, None, Event::Synced).await;
     crate::ledger::transfers::after_import(
         &state.db,
         &*state.ledger.dividends,
@@ -1050,6 +1089,7 @@ pub async fn poll_webview_status(
                         .filter(|_| current.remember_session);
                     ensure_session_row(state, &mut tx.as_handle(), member_id, session).await?;
                     tx.commit().await?;
+                    history::record(state, member_id, SOURCE, None, Event::SignedIn).await;
                     true
                 }
             };
@@ -1195,9 +1235,14 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
             return result(SyncStatus::Failed, "Unexpected sync error");
         }
     };
-    match unattended_sync(state, member_id, &session).await {
-        Ok(()) => result(SyncStatus::Synced, ""),
+    let mut stage = Stage::Read;
+    match unattended_sync(state, member_id, &session, &mut stage).await {
+        Ok(()) => {
+            history::record(state, member_id, SOURCE, None, Event::Synced).await;
+            result(SyncStatus::Synced, "")
+        }
         Err(JobError::Sync(error)) => {
+            record_failure(state, member_id, stage, &error).await;
             tracing::warn!(
                 "Revolut scheduled sync failed for member {member_id} (code={})",
                 error.code().unwrap_or("null")
@@ -1205,6 +1250,7 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
             SourceSyncResult::from_sync_exception(SOURCE, error.code(), Some(&error.message))
         }
         Err(other) => {
+            history::record(state, member_id, SOURCE, None, Event::Failed(stage, None)).await;
             tracing::error!(
                 "Revolut scheduled sync failed unexpectedly for member {member_id}: {other}"
             );
@@ -1217,6 +1263,7 @@ async fn unattended_sync(
     state: &AppState,
     member_id: i64,
     session: &SessionRow,
+    stage: &mut Stage,
 ) -> Result<(), JobError> {
     let access = if webview_supported(state) {
         Access::Desktop(session)
@@ -1231,6 +1278,7 @@ async fn unattended_sync(
         }
         Err(other) => return Err(other),
     };
+    *stage = Stage::Import;
     let categorization = load_categorization(state, member_id).await?;
     prefetch_rates(state, member_id, harvested.iter()).await?;
     let mut tx = state.db.begin().await?;

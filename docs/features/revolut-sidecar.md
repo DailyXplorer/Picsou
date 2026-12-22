@@ -14,6 +14,8 @@ vaults, transactions); Invest/crypto are separate future phases (endpoints noted
 
 ## How it works
 
+[Sync history](bank-sync.md#direct-sync-history) records a completed WebView sign-in separately from the account import. Only a changed, saved desktop grant produces a renewal event. A preview alone cannot register an import.
+
 The `services/revolut-auth/` sidecar (Python + FastAPI + **Camoufox** = stealth Firefox) owns a
 **persistent browser profile per member** and exposes ONE data endpoint:
 

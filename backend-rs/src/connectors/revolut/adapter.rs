@@ -191,6 +191,21 @@ pub async fn sync(
     if let Access::Desktop(row) = access {
         if let Some(next) = node.get("sessionState").and_then(Value::as_str) {
             desktop::replace(state, member_id, row, Some(next)).await?;
+            if row.webview_session_enc.is_some() && body["sessionState"].as_str() != Some(next) {
+                use crate::sync::history::{self, Event};
+                history::record(state, member_id, "revolut", None, Event::Renewed).await;
+            }
+        }
+        // The desktop bridge can confirm a refresh even when the subsequent
+        // read fails. Only expose the fixed collection codes, never its text.
+        if let Some(
+            code @ ("PORTFOLIO_INCOMPLETE"
+            | "UPSTREAM_UNAVAILABLE"
+            | "UPSTREAM_FORMAT_CHANGED"
+            | "INVALID_DATA"),
+        ) = node["collectionError"].as_str()
+        {
+            return Err(SyncError::with_code(code, GENERIC_FAILURE).into());
         }
         if node.get("collectionError").is_some() || !node["accounts"].is_array() {
             return Err(sync_error(GENERIC_FAILURE));
