@@ -684,7 +684,7 @@ impl AmexWebviewManager {
     ) -> Result<Value, ApiError> {
         let cookie_header = {
             let guard = jar.lock().unwrap_or_else(|e| e.into_inner());
-            build_cookie_header(&guard, API_HOST)
+            build_cookie_header(&guard, API_HOST, path)
         };
         let url = format!("https://{API_HOST}{path}");
         let mut req = self
@@ -714,7 +714,7 @@ impl AmexWebviewManager {
             .collect();
         if !set_cookies.is_empty() {
             let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
-            merge_set_cookies(&mut guard, &set_cookies, API_HOST);
+            merge_set_cookies(&mut guard, &set_cookies, API_HOST, path);
         }
 
         let status = resp.status();

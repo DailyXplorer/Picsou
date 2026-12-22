@@ -686,10 +686,13 @@ impl BnpWebviewManager {
         brand: Brand,
         landing: Option<String>,
     ) -> Result<(String, Vec<NormalizedAccount>, Vec<UnsupportedProduct>), ApiError> {
-        let (accounts, unsupported) = fetch_snapshot_with(|method, path, body| {
-            let win = window.clone();
-            async move { webview_fetch_json(&win, method, path, body).await }
-        })
+        let (accounts, unsupported) = fetch_snapshot_with(
+            |method, path, body| {
+                let win = window.clone();
+                async move { webview_fetch_json(&win, method, path, body).await }
+            },
+            || {},
+        )
         .await?;
 
         // Read cookies off the main thread (safe on both macOS WKWebView and Windows WebView2).
@@ -757,14 +760,24 @@ impl BnpWebviewManager {
                 );
             })?;
 
-        let confirmed = checkpoint(&decoded.cookies, &jar).and_then(|cookies| {
-            encode_session(decoded.brand, cookies, decoded.landing.as_deref()).ok()
-        });
-        let snapshot = match fetch_snapshot_with(|method, path, body| {
-            let host = host.clone();
-            let jar = Arc::clone(&jar);
-            async move { self.http_fetch_json(&host, &jar, method, path, body).await }
-        })
+        let verified = || {
+            checkpoint(&decoded.cookies, &jar).and_then(|cookies| {
+                encode_session(decoded.brand, cookies, decoded.landing.as_deref()).ok()
+            })
+        };
+        let mut confirmed = verified();
+        let snapshot = match fetch_snapshot_with(
+            |method, path, body| {
+                let host = host.clone();
+                let jar = Arc::clone(&jar);
+                async move { self.http_fetch_json(&host, &jar, method, path, body).await }
+            },
+            || {
+                if let Some(newer) = verified() {
+                    confirmed = Some(newer);
+                }
+            },
+        )
         .await
         {
             Ok(snapshot) => snapshot,
@@ -794,7 +807,7 @@ impl BnpWebviewManager {
     ) -> Result<Value, ApiError> {
         let cookie_header = {
             let guard = jar.lock().unwrap_or_else(|e| e.into_inner());
-            build_cookie_header(&guard, host)
+            build_cookie_header(&guard, host, path)
         };
         // The stored jar may still contain unrelated or expired cookies after
         // a long pause. Never send an anonymous account request in that case.
@@ -842,7 +855,7 @@ impl BnpWebviewManager {
             .collect();
         if !set_cookies.is_empty() {
             let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
-            merge_set_cookies(&mut guard, &set_cookies, host);
+            merge_set_cookies(&mut guard, &set_cookies, host, path);
         }
 
         let status = resp.status();
@@ -912,6 +925,7 @@ fn finish_refresh(
 /// Shared snapshot orchestrator used for both in-WebView fetches and direct HTTP refreshes.
 async fn fetch_snapshot_with<F, Fut>(
     fetch: F,
+    on_balances: impl FnOnce(),
 ) -> Result<(Vec<NormalizedAccount>, Vec<UnsupportedProduct>), ApiError>
 where
     F: Fn(&'static str, &'static str, Option<Value>) -> Fut,
@@ -925,6 +939,14 @@ where
     let accounts_data = unwrap_envelope(&accounts_raw)?;
     let (rows, unsupported) = bnp_parsers::parse_accounts(&accounts_data, &ibans)
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.0))?;
+
+    // A verified balance may rotate the session a second time. Later
+    // history errors can overwrite those cookies with anonymous ones.
+    if rows.iter().any(|row| {
+        row.balance.is_some() && !row.cash && !matches!(row.kind, "ASSURANCE_VIE" | "PER" | "LOAN")
+    }) {
+        on_balances();
+    }
 
     let today = Local::now().date_naive();
     let start_date = (today - TimeDelta::days(365)).format("%d%m%Y").to_string();
@@ -1268,22 +1290,40 @@ pub fn cookie_sent_to(cookie: &StoredCookie, host: &str) -> bool {
     !domain.is_empty() && is_domain_or_subdomain(&host_lower, &domain)
 }
 
-pub(crate) fn build_cookie_header(cookies: &[StoredCookie], host: &str) -> String {
-    build_cookie_header_at(cookies, host, Utc::now().timestamp())
+// RFC 6265 §5.1.4. Some callers include query parameters in the path.
+// A slash in a parameter cannot widen a cookie's scope.
+fn request_path(target: &str) -> &str {
+    target
+        .split(['?', '#'])
+        .next()
+        .filter(|s| s.starts_with('/'))
+        .unwrap_or("/")
 }
 
-fn build_cookie_header_at(cookies: &[StoredCookie], host: &str, now: i64) -> String {
+fn path_matches(request: &str, path: &str) -> bool {
+    request
+        .strip_prefix(path)
+        .is_some_and(|rest| rest.is_empty() || path.ends_with('/') || rest.starts_with('/'))
+}
+
+pub(crate) fn build_cookie_header(cookies: &[StoredCookie], host: &str, path: &str) -> String {
+    build_cookie_header_at(cookies, host, path, Utc::now().timestamp())
+}
+
+fn build_cookie_header_at(cookies: &[StoredCookie], host: &str, target: &str, now: i64) -> String {
+    let path = request_path(target);
     let host_lower = host.to_ascii_lowercase();
     // Deduplicate by cookie name: when multiple scopes match `host`, keep the most specific
     // (longest normalized domain, then longest path, then latest entry in the jar).
     let mut chosen: Vec<&StoredCookie> = Vec::new();
     let mut index_by_name: HashMap<&str, (usize, usize, usize)> = HashMap::new();
-    // A cookie can expire between syncs. Filter before ranking so a stale host
-    // cookie never hides a live domain cookie with the same name.
-    for c in cookies
-        .iter()
-        .filter(|c| c.expires.is_none_or(|end| end > now) && cookie_sent_to(c, &host_lower))
-    {
+    // Filter before ranking. A login-page cookie or an expired host cookie
+    // must not shadow the one the bank issued for account reads.
+    for c in cookies.iter().filter(|c| {
+        c.expires.is_none_or(|end| end > now)
+            && cookie_sent_to(c, &host_lower)
+            && path_matches(path, c.path.as_deref().unwrap_or("/"))
+    }) {
         let dom_len = c
             .domain
             .as_deref()
@@ -1339,17 +1379,26 @@ pub(crate) fn merge_set_cookies(
     jar: &mut Vec<StoredCookie>,
     headers: &[String],
     default_host: &str,
+    path: &str,
 ) {
-    merge_set_cookies_at(jar, headers, default_host, Utc::now().timestamp());
+    merge_set_cookies_at(jar, headers, default_host, path, Utc::now().timestamp());
 }
 
 fn merge_set_cookies_at(
     jar: &mut Vec<StoredCookie>,
     headers: &[String],
     default_host: &str,
+    target: &str,
     now_unix: i64,
 ) {
     let default_host_lower = default_host.to_ascii_lowercase();
+    // A missing or malformed Path is scoped to the request directory. This
+    // also applies to deletion, so logout in a subdirectory cannot erase a sibling.
+    let default_path = request_path(target)
+        .rsplit_once('/')
+        .map(|(directory, _)| directory)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
     for raw in headers {
         let mut parts = raw.split(';');
         let Some(first) = parts.next() else { continue };
@@ -1362,7 +1411,7 @@ fn merge_set_cookies_at(
             continue;
         }
         let mut domain = default_host_lower.clone();
-        let mut path = Some("/".to_owned());
+        let mut path = default_path;
         let mut http_only = None;
         let mut secure = None;
         let mut max_age: Option<i64> = None;
@@ -1380,8 +1429,8 @@ fn merge_set_cookies_at(
                         break;
                     }
                     domain = format!(".{canon}");
-                } else if k.eq_ignore_ascii_case("path") && !v.is_empty() {
-                    path = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("path") {
+                    path = if v.starts_with('/') { v } else { default_path };
                 } else if k.eq_ignore_ascii_case("max-age") {
                     if let Ok(secs) = v.parse::<i64>() {
                         max_age = Some(secs);
@@ -1411,7 +1460,6 @@ fn merge_set_cookies_at(
             },
         };
         let canon_domain = domain.trim_start_matches('.');
-        let target_path = path.as_deref().unwrap_or("/");
         jar.retain(|c| {
             !(c.name == name
                 && c.domain
@@ -1419,7 +1467,7 @@ fn merge_set_cookies_at(
                     .unwrap_or("")
                     .trim_start_matches('.')
                     .eq_ignore_ascii_case(canon_domain)
-                && c.path.as_deref().unwrap_or("/") == target_path)
+                && c.path.as_deref().unwrap_or("/") == path)
         });
         if expired {
             continue;
@@ -1431,7 +1479,7 @@ fn merge_set_cookies_at(
             name: name.to_owned(),
             value: value.to_owned(),
             domain: Some(domain),
-            path,
+            path: Some(path.to_owned()),
             expires,
             http_only,
             secure,
@@ -1526,6 +1574,53 @@ pub(crate) fn random_hex(num_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn passbook_checkpoint_precedes_a_failed_history_read() {
+        let jar = Mutex::new("initial");
+        let mut confirmed = "initial";
+        let result = fetch_snapshot_with(
+            |_, path, _| {
+                let response = match path {
+                    EP_IBANS => Ok(json!({"codeRetour":0,"data":{"listeRib":[]}})),
+                    EP_ACCOUNTS => {
+                        *jar.lock().unwrap() = "updated";
+                        Ok(json!({"codeRetour":0,"data":{"infoUdc":{"familleCompte":[
+                            {"idFamilleCompte":"2","compte":[{"key":"k","value":"1234",
+                             "libelleProduit":"Livret A","soldeDispo":12}]}
+                        ]}}}))
+                    }
+                    EP_HISTORY => {
+                        *jar.lock().unwrap() = "error-page";
+                        Err(ApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "UPSTREAM_UNAVAILABLE",
+                        ))
+                    }
+                    _ => panic!("unexpected call"),
+                };
+                std::future::ready(response)
+            },
+            || confirmed = *jar.lock().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*jar.lock().unwrap(), "error-page");
+        let body = finish_refresh(
+            BNP_BRAND,
+            BNP_BRAND.site,
+            result,
+            vec![],
+            Some(confirmed.into()),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(body).unwrap(),
+            json!({
+                "sessionState":"updated", "collectionError":"PORTFOLIO_INCOMPLETE"
+            })
+        );
+    }
 
     #[test]
     fn refresh_preserves_verified_cookies_across_incomplete_reads_and_empty_exports() {
@@ -1778,19 +1873,21 @@ mod tests {
             &mut jar,
             &["SID=abc; Path=/; HttpOnly".to_owned()],
             "mabanque.bnpparibas",
+            "/",
         );
         assert_eq!(jar.len(), 1);
         merge_set_cookies(
             &mut jar,
             &["SID=; Max-Age=0; Path=/".to_owned()],
             "mabanque.bnpparibas",
+            "/",
         );
         assert!(jar.is_empty());
 
         let many: Vec<String> = (0..(MAX_COOKIES + 15))
             .map(|i| format!("c{i}=v{i}; Path=/"))
             .collect();
-        merge_set_cookies(&mut jar, &many, "mabanque.bnpparibas");
+        merge_set_cookies(&mut jar, &many, "mabanque.bnpparibas", "/");
         assert_eq!(jar.len(), MAX_COOKIES);
     }
 
@@ -1805,6 +1902,82 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert_eq!(error.detail, "SESSION_EXPIRED");
+    }
+
+    #[test]
+    fn page_cookies_never_shadow_a_live_account_session() {
+        let host = "bank.example";
+        let mut jar = Vec::new();
+        merge_set_cookies_at(
+            &mut jar,
+            &[
+                "sid=active; Path=/".into(),
+                "sid=login; Path=/login".into(),
+                "other=private; Path=/account/".into(),
+            ],
+            host,
+            "/",
+            100,
+        );
+        for path in [
+            "/",
+            "/accounts",
+            "/logins",
+            "/login%2Fstep",
+            "/accounts?next=/login",
+        ] {
+            assert_eq!(
+                build_cookie_header_at(&jar, host, path, 101),
+                "sid=active",
+                "{path}"
+            );
+        }
+        for path in ["/login", "/login/step", "/login?step=1"] {
+            assert_eq!(
+                build_cookie_header_at(&jar, host, path, 101),
+                "sid=login",
+                "{path}"
+            );
+        }
+        assert_eq!(
+            build_cookie_header_at(&jar, host, "/account/", 101),
+            "sid=active; other=private"
+        );
+    }
+
+    #[test]
+    fn a_rotation_without_a_path_only_updates_its_request_directory() {
+        let host = "bank.example";
+        for suffix in ["", "; Path=relative", "; Path="] {
+            let mut jar = Vec::new();
+            merge_set_cookies_at(&mut jar, &["sid=active; Path=/".into()], host, "/", 100);
+            merge_set_cookies_at(
+                &mut jar,
+                &[format!("sid=renewed{suffix}")],
+                host,
+                "/api/session?q=/other/path",
+                101,
+            );
+            assert_eq!(
+                build_cookie_header_at(&jar, host, "/other", 102),
+                "sid=active"
+            );
+            assert_eq!(
+                build_cookie_header_at(&jar, host, "/api/balances", 102),
+                "sid=renewed"
+            );
+            merge_set_cookies_at(
+                &mut jar,
+                &["sid=; Max-Age=0".into()],
+                host,
+                "/api/logout",
+                103,
+            );
+            assert_eq!(
+                build_cookie_header_at(&jar, host, "/api/balances", 104),
+                "sid=active"
+            );
+        }
     }
 
     #[test]
@@ -1827,19 +2000,25 @@ mod tests {
             ..live.clone()
         };
         assert_eq!(
-            build_cookie_header(&[live, stale.clone()], host),
+            build_cookie_header(&[live, stale.clone()], host, "/"),
             "test=active"
         );
-        assert!(build_cookie_header(&[stale], host).is_empty());
+        assert!(build_cookie_header(&[stale], host, "/").is_empty());
     }
 
     #[test]
     fn renewed_cookie_expires_at_its_deadline_on_every_request() {
         for host in ["mabanque.bnpparibas", "www.hellobank.fr", "example.com"] {
             let mut jar = Vec::new();
-            merge_set_cookies_at(&mut jar, &["test=renewed; Max-Age=30".into()], host, 100);
-            assert_eq!(build_cookie_header_at(&jar, host, 129), "test=renewed");
-            assert!(build_cookie_header_at(&jar, host, 130).is_empty());
+            merge_set_cookies_at(
+                &mut jar,
+                &["test=renewed; Max-Age=30".into()],
+                host,
+                "/",
+                100,
+            );
+            assert_eq!(build_cookie_header_at(&jar, host, "/", 129), "test=renewed");
+            assert!(build_cookie_header_at(&jar, host, "/", 130).is_empty());
         }
     }
 
@@ -1854,16 +2033,18 @@ mod tests {
             &mut jar,
             &["SID=v1; Domain=hellobank.fr; Path=/".to_owned()],
             "www.hellobank.fr",
+            "/",
             now,
         );
-        assert_eq!(build_cookie_header(&jar, "www.hellobank.fr"), "SID=v1");
-        assert_eq!(build_cookie_header(&jar, "evil-hellobank.fr"), "");
+        assert_eq!(build_cookie_header(&jar, "www.hellobank.fr", "/"), "SID=v1");
+        assert_eq!(build_cookie_header(&jar, "evil-hellobank.fr", "/"), "");
 
         // Foreign Domain attribute is rejected.
         merge_set_cookies_at(
             &mut jar,
             &["EVIL=1; Domain=evil.example; Path=/".to_owned()],
             "www.hellobank.fr",
+            "/",
             now,
         );
         assert_eq!(jar.len(), 1);
@@ -1886,26 +2067,29 @@ mod tests {
             &mut jar,
             &["SID=v2; Domain=.hellobank.fr; Path=/".to_owned()],
             "www.hellobank.fr",
+            "/",
             now,
         );
         assert_eq!(jar.len(), 1);
-        assert_eq!(build_cookie_header(&jar, "www.hellobank.fr"), "SID=v2");
+        assert_eq!(build_cookie_header(&jar, "www.hellobank.fr", "/"), "SID=v2");
 
         // Overlapping scopes in the jar emit only the most specific cookie per name.
         merge_set_cookies_at(
             &mut jar,
             &["SID=host-specific; Path=/".to_owned()],
             "www.hellobank.fr",
+            "/",
             now,
         );
         assert_eq!(
-            build_cookie_header(&jar, "www.hellobank.fr"),
+            build_cookie_header(&jar, "www.hellobank.fr", "/"),
             "SID=host-specific"
         );
         merge_set_cookies_at(
             &mut jar,
             &["SID=; Path=/; Max-Age=0".to_owned()],
             "www.hellobank.fr",
+            "/",
             now,
         );
 
@@ -1917,6 +2101,7 @@ mod tests {
                     .to_owned(),
             ],
             "www.hellobank.fr",
+            "/",
             now,
         );
         assert!(jar.is_empty(), "expected SID to be deleted, jar={jar:?}");
@@ -1926,6 +2111,7 @@ mod tests {
             &mut jar,
             &["TOK=abc; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=3600".to_owned()],
             "www.hellobank.fr",
+            "/",
             now,
         );
         assert_eq!(jar.len(), 1);
@@ -1935,6 +2121,7 @@ mod tests {
             &mut jar,
             &["TOK=deleted; Path=/; Expires=Thu, 01-Jan-1970 00:00:00 GMT".to_owned()],
             "www.hellobank.fr",
+            "/",
             now,
         );
         assert!(jar.is_empty(), "expected TOK to be deleted, jar={jar:?}");
@@ -1944,6 +2131,7 @@ mod tests {
             &mut jar,
             &["KEEP=yes; Path=/; Expires=Thu, 15 Jan 2026 11:00:00 GMT".to_owned()],
             "www.hellobank.fr",
+            "/",
             now,
         );
         assert_eq!(jar.len(), 1);
