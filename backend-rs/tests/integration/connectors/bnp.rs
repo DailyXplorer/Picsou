@@ -695,7 +695,20 @@ async fn webview_endpoints_are_desktop_only_and_drive_full_sync_on_desktop() {
         "desktop-jar-1"
     );
 
-    // Cancel flow removes pending login and calls bridge cancel.
+    // A failed read can leave a usable session. Cancelling a voluntary new
+    // login must preserve it and the timestamp of the last successful import.
+    sidecar.reset().await;
+    fail(
+        &sidecar,
+        "/accounts",
+        502,
+        json!({"detail":"UPSTREAM_UNAVAILABLE"}),
+    )
+    .await;
+    let failed = sync(&desktop_app, &client).await;
+    assert_eq!(failed["lastSyncError"], "UPSTREAM_UNAVAILABLE");
+    assert_eq!(failed["isActive"], true);
+    assert!(final_st["lastSuccessfulSyncAt"].is_string());
     sidecar.reset().await;
     answer(
         &sidecar,
@@ -721,6 +734,12 @@ async fn webview_endpoints_are_desktop_only_and_drive_full_sync_on_desktop() {
     let cancelled = client.post("/api/bnp/webview/cancel/wv-2").send().await;
     assert_eq!(cancelled.status, 200);
     assert_eq!(cancelled.json()["cancelled"], true);
+    let retained = session_of(&desktop_app, BANK, member_id).await.unwrap();
+    assert_eq!(retained.session_state, row.session_state);
+    assert_eq!(
+        status(&client).await["lastSuccessfulSyncAt"],
+        final_st["lastSuccessfulSyncAt"]
+    );
     assert_eq!(
         client
             .get("/api/bnp/webview/status/wv-2")

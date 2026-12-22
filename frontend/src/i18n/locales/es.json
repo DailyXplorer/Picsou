@@ -2661,6 +2661,7 @@
         "hint": "Inicia sesión directamente en el portal oficial del banco en una ventana dedicada. Picsou nunca ve tus credenciales.",
         "connect": "Conectar con {{brand}}",
         "reconnect": "Reconectar {{brand}}",
+        "retryOrReconnect": "Picsou no ha podido leer tus cuentas. Vuelve a intentarlo o inicia sesión de nuevo si el problema persiste.",
         "waiting": "Inicia sesión en la ventana de {{brand}} que se acaba de abrir…",
         "waitingHint": "Introduce tus credenciales y aprueba Clé Digitale directamente en el sitio del banco. La ventana se cerrará automáticamente al terminar.",
         "fetching": "Sesión iniciada — recuperando tus cuentas…"

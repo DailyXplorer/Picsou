@@ -3046,6 +3046,7 @@
         "hint": "Connectez-vous directement sur le portail officiel de la banque dans une fenêtre dédiée. Picsou ne voit jamais vos identifiants.",
         "connect": "Se connecter sur {{brand}}",
         "reconnect": "Reconnecter {{brand}}",
+        "retryOrReconnect": "Picsou n’a pas pu lire vos comptes. Réessayez ou reconnectez-vous si le problème persiste.",
         "waiting": "Connectez-vous dans la fenêtre {{brand}} qui vient de s'ouvrir…",
         "waitingHint": "Saisissez vos identifiants et validez votre Clé Digitale directement sur le site de la banque. La fenêtre se fermera automatiquement une fois la connexion établie.",
         "fetching": "Connexion réussie, récupération de vos comptes…"

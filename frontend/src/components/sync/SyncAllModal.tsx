@@ -73,6 +73,7 @@ import type { SidecarProviderId } from '@/features/sync/providers'
 import { extractTypedErrorCode, sanitizeConnectorErrorCode, SIDECAR_PROVIDER_TO_CONNECTOR_ID } from '@/lib/connector-report'
 import { formatApiError, formatCryptoExchangeError, formatTrAuthError, formatYomoniError, isTrAttemptOverError, isTrInvalidSessionStateError, isTrSessionDeadError } from '@/lib/errors'
 import { TrAppConfirmation } from '@/components/sync/TrAppConfirmation'
+import { offerBnpSignIn } from '@/features/sync/sidecar-errors'
 import { syncKeys } from '@/features/sync/keys'
 import { isRevolutReady, revolutErrorLabel } from '@/features/sync/revolut-phase'
 import { TR_AUTHENTICATOR_CODE_LENGTH, TR_PIN_MAX_LENGTH, TR_VERIFICATION_CODE_LENGTH } from '@/lib/constants'
@@ -117,10 +118,11 @@ type SyncConnection = {
   needsReauth?: boolean
   /** Its tab can log in again from stored credentials, so the row asks it to start at once. */
   canReconnect?: boolean
+  offerSignIn?: boolean
 }
 
 type SessionProvider = Pick<SyncConnection,
-  'name' | 'lastSyncedAt' | 'lastFailedAt' | 'syncSidecar' | 'retryStatus' | 'failureCode' | 'running' | 'canReconnect'
+  'name' | 'lastSyncedAt' | 'lastFailedAt' | 'syncSidecar' | 'retryStatus' | 'failureCode' | 'running' | 'canReconnect' | 'offerSignIn'
 > & {
   type: SyncConnection['providerType']
   provider: string | null
@@ -260,6 +262,7 @@ function useSidecarRow(
     // A first import can fail before the connector has created a single account.
     hasSession: data != null && (data.syncStatus !== 'IDLE'
       || ('savedIdentifier' in data && data.savedIdentifier != null)),
+    offerSignIn: id === 'bnp' && !isError && offerBnpSignIn(data),
     canReconnect: data != null && 'canReconnect' in data && data.canReconnect === true,
     ...sessionDates(data),
     failed,
@@ -538,6 +541,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
       lastSyncedAt: provider.lastSyncedAt,
       needsReauth,
       canReconnect: provider.canReconnect,
+      offerSignIn: provider.offerSignIn && !requestCode && !needsReauth,
       syncSidecar: provider.syncSidecar,
       failureCode: failureCode ?? (provider.failed ? 'UNKNOWN' : undefined),
       lastFailedAt: provider.lastFailedAt,
@@ -947,6 +951,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
               const isRevolut = connection.providerType === 'revolut'
               const revolutNeedsEnrolment = isRevolut && !revolutReady && revolutStatus?.webviewLoginSupported !== true
               const tab = ownTab(connection, revolutReady)
+              const offerSignIn = connection.offerSignIn && !isSyncing
               const trSignIn = isTr && !trStatus?.isActive
               // The accessible name says which connection and where the button leads; the visible
               // words are the short verb, contained in that name.
@@ -1069,9 +1074,27 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
                       <ConnectorDiagnostic
                         key={failureCode}
                         code={failureCode}
+                        message={offerSignIn ? t('sync.bnp.webview.retryOrReconnect') : undefined}
                         statusUnavailable={!!connection.retryStatus}
                         reconnect={connection.needsReauth || trSignIn}
                       />
+                    )}
+
+                    {offerSignIn && (
+                      <div className="flex">
+                        <Button
+                          label={t('sync.all.reconnect')}
+                          variant="secondary"
+                          size="sm"
+                          endContent={<Icon icon={ArrowSquareOut} size="sm" />}
+                          onClick={() => {
+                            navigate(`/sync?tab=${connection.providerType}`)
+                            onOpenChange(false)
+                          }}
+                        >
+                          {t('sync.all.actions.reconnect')}
+                        </Button>
+                      </div>
                     )}
 
                     {/* Trade Republic signs in here, in the row, without leaving the dialog. */}

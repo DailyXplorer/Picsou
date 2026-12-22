@@ -247,6 +247,7 @@ describe('BnpTab', () => {
       .mockResolvedValueOnce({ data: { cancelled: true } })
     renderTab()
     expect(await screen.findByText('sync.bnp.webview.retryOrReconnect')).toBeInTheDocument()
+    expect(screen.queryByText('sync.bnp.sessionActive')).not.toBeInTheDocument()
     expect(apiPost).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('radio', { name: 'sync.bnp.brands.hellobank' }))
     fireEvent.click(screen.getByText(/sync\.bnp\.webview\.reconnect/))

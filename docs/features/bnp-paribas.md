@@ -255,8 +255,17 @@ Picsou:
    into the encrypted `sessionState`, and the login window closes automatically.
 5. `GET /api/bnp/webview/status/{processId}` persists the encrypted session and queues the standard
    BNP sync (`POST /accounts`), while `POST /api/bnp/webview/cancel/{processId}` (or closing the window)
-   cancels cleanly. Subsequent refreshes reuse stored cookies over HTTP and return `401 SESSION_EXPIRED`
-   once the bank's ~15-24 min idle window expires, prompting a one-click reconnect.
+   cancels cleanly. Later refreshes check cookie expiry before each request. When no cookie
+   applies to the host, Picsou asks you to sign in again without sending an anonymous request.
+
+If a Desktop sync returns `UPSTREAM_UNAVAILABLE` while the session is still active, you can retry
+or choose **Reconnect** in **Sync accounts**. Select BNP Paribas or Hello bank! and confirm
+the new sign-in on the connector page. Cancelling leaves the existing session and the time
+of the last successful import intact. **Sync all** never starts a sign-in.
+
+The Desktop log distinguishes a transport failure, HTTP error, failed session check and
+collection failure. It records only fixed stages, error categories and HTTP status codes.
+A failed check alone cannot establish that the bank is down or that a session expired.
 
 ## Verification boundary
 

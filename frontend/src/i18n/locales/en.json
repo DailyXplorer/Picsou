@@ -3046,6 +3046,7 @@
         "hint": "Sign in directly on your bank's official portal in a dedicated window. Picsou never sees your credentials.",
         "connect": "Sign in to {{brand}}",
         "reconnect": "Reconnect {{brand}}",
+        "retryOrReconnect": "Picsou couldn’t read your accounts. Try again or sign in again if the problem persists.",
         "waiting": "Sign in using the {{brand}} window that just opened…",
         "waitingHint": "Enter your credentials and approve Clé Digitale directly on the bank's site. The window closes automatically once signed in.",
         "fetching": "Signed in — fetching your accounts…"

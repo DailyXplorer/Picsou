@@ -37,14 +37,15 @@ interface DiagnosticProps {
   code: string
   reconnect?: boolean
   statusUnavailable?: boolean
+  message?: string
 }
 
-export function ConnectorDiagnostic({ code, reconnect = false, statusUnavailable = false }: DiagnosticProps) {
+export function ConnectorDiagnostic({ code, reconnect = false, statusUnavailable = false, message }: DiagnosticProps) {
   const { t } = useTranslation()
   return (
     <div className="flex flex-col gap-1">
       <Text role="status" type="supporting">
-        {statusUnavailable ? t('sync.failure.statusUnavailable') : t(`sync.failure.${failureKey(code, reconnect)}`)}
+        {statusUnavailable ? t('sync.failure.statusUnavailable') : message ?? t(`sync.failure.${failureKey(code, reconnect)}`)}
       </Text>
       <ConnectorErrorCode code={code} />
     </div>
