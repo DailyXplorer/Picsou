@@ -240,6 +240,39 @@ describe('BnpTab', () => {
     expect(screen.queryByText(/secret-id-1/)).toBeNull()
   })
 
+  it('reconnects a failed active Desktop session without deleting it on cancel', async () => {
+    apiGet.mockResolvedValue({ data: { ...ACTIVE, webviewLoginSupported: true,
+      syncStatus: 'FAILED', lastSyncError: 'UPSTREAM_UNAVAILABLE' } })
+    apiPost.mockResolvedValueOnce({ data: { processId: 'wv-retry', status: 'WAITING_LOGIN' } })
+      .mockResolvedValueOnce({ data: { cancelled: true } })
+    renderTab()
+    expect(await screen.findByText('sync.bnp.webview.retryOrReconnect')).toBeInTheDocument()
+    expect(apiPost).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('radio', { name: 'sync.bnp.brands.hellobank' }))
+    fireEvent.click(screen.getByText(/sync\.bnp\.webview\.reconnect/))
+    expect(await screen.findByText(/^sync\.bnp\.webview\.waiting\b/)).toBeInTheDocument()
+    expect(apiPost).toHaveBeenCalledWith('/bnp/webview/start', { brand: 'hellobank' })
+    expect(screen.queryByText('sync.bnp.sync')).not.toBeInTheDocument()
+    expect(screen.queryByText('sync.bnp.clearSession')).not.toBeInTheDocument()
+    expect(screen.queryByText('sync.bnp.webview.retryOrReconnect')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('common.cancel'))
+    expect(await screen.findByText('sync.bnp.sync')).toBeInTheDocument()
+    expect(apiPost).toHaveBeenCalledWith('/bnp/webview/cancel/wv-retry')
+    expect(apiDelete).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [false, 'FAILED', 'UPSTREAM_UNAVAILABLE'],
+    [true, 'RUNNING', 'UPSTREAM_UNAVAILABLE'],
+    [true, 'FAILED', 'RATE_LIMITED'],
+  ] as const)('keeps the active session UI for Desktop=%s, %s and %s', async (webviewLoginSupported, syncStatus, lastSyncError) => {
+    apiGet.mockResolvedValue({ data: { ...ACTIVE, webviewLoginSupported, syncStatus, lastSyncError } })
+    renderTab()
+    await screen.findByText('sync.bnp.sessionActive')
+    expect(screen.queryByText(/sync\.bnp\.webview\.reconnect/)).toBeNull()
+    expect(apiPost).not.toHaveBeenCalled()
+  })
+
   it('uses the 1-click native WebView flow on Desktop and cancels cleanly', async () => {
     apiGet.mockResolvedValue({ data: { ...DISCONNECTED, webviewLoginSupported: true } })
     apiPost.mockImplementation((url: string) => {
