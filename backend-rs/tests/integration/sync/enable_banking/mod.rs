@@ -4,6 +4,7 @@
 mod cards;
 mod connect;
 mod connector;
+mod continuity;
 mod controller;
 mod deferred_cards;
 mod resync;

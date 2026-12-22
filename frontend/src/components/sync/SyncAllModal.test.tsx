@@ -1576,6 +1576,22 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
     }
   })
 
+  it('only offers reconnect for an expired consent and still syncs the other banks', async () => {
+    banksFixture = [
+      { ...NO_ACCOUNTS_BANK, status: 'EXPIRED', errorCode: null },
+      { ...NO_ACCOUNTS_BANK, id: 12, institutionName: 'Bank B', status: 'LINKED', errorCode: null },
+    ]
+    apiPost.mockResolvedValue({ data: [] })
+    renderModal()
+    const row = within((await screen.findByText('Test Bank')).closest('li') as HTMLElement)
+    expect(row.getByText('sync.connectionStatus.EXPIRED')).toBeInTheDocument()
+    expect(row.getAllByRole('button')).toHaveLength(1)
+    expect(row.getByRole('button', { name: 'sync.banks.reconnect' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/12/retry'))
+    expect(apiPost).not.toHaveBeenCalledWith('/sync/11/retry')
+  })
+
   it('renders NO_ACCOUNTS with Reconnect only and excludes it from "Sync all"', async () => {
     banksFixture = [NO_ACCOUNTS_BANK]
     renderModal()

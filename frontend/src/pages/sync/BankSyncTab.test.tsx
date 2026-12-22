@@ -151,6 +151,19 @@ describe('BankSyncTab retries', () => {
 })
 
 describe('BankSyncTab expired consent', () => {
+  it('shows the deadline only when the linked bank gave one', async () => {
+    apiGet.mockReset()
+    const active = { id: 1, institutionName: 'Bank A', status: 'LINKED', lastSyncedAt: null }
+    apiGet.mockImplementation((url: string) => Promise.resolve({ data: url === '/sync/status' ? [
+      { ...active, consentValidUntil: '2027-01-03T11:00:00Z' },
+      { ...active, id: 2, institutionName: 'Bank B' },
+    ] : [] }))
+    renderTab()
+    const row = (await screen.findByText('Bank A')).closest('li') as HTMLElement
+    expect(within(row).getByText('sync.banks.consentUntil')).toBeInTheDocument()
+    expect(screen.getAllByText('sync.banks.consentUntil')).toHaveLength(1)
+  })
+
   it('offers to sign in again, and neither a retry nor a report', async () => {
     apiGet.mockReset()
     apiPost.mockReset()

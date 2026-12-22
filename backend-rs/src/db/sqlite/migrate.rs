@@ -59,6 +59,9 @@ const V22_IBKR_CASH_HISTORY_BACKFILL: &str =
 const V23_REVOLUT_WEBVIEW_SESSION: &str =
     include_str!("migrations/V23__revolut_webview_session.sql");
 
+const V24_ENABLE_BANKING_CONTINUITY: &str =
+    include_str!("migrations/V24__enable_banking_continuity.sql");
+
 /// Metadata table tracking applied SQLite schema migrations.
 pub const HISTORY_TABLE: &str = "picsou_sqlite_migrations";
 
@@ -283,6 +286,13 @@ pub fn migrations() -> Vec<SqliteMigration> {
             description: "revolut webview session",
             sql: V23_REVOLUT_WEBVIEW_SESSION,
             checksum: sha256_checksum(V23_REVOLUT_WEBVIEW_SESSION),
+            mode: MigrationMode::Transactional,
+        },
+        SqliteMigration {
+            version: "24",
+            description: "enable banking continuity",
+            sql: V24_ENABLE_BANKING_CONTINUITY,
+            checksum: sha256_checksum(V24_ENABLE_BANKING_CONTINUITY),
             mode: MigrationMode::Transactional,
         },
     ]

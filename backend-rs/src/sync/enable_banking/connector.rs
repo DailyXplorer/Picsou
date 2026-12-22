@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -182,6 +182,18 @@ async fn call<T: DeserializeOwned>(
         status.as_u16(),
         &text,
     );
+    // A generic 401 can be an application error. Only a structured refusal of
+    // this session proves the user needs to authorise access again.
+    if status.is_client_error()
+        && path.starts_with("/sessions/")
+        && let Ok(body) = serde_json::from_str::<serde_json::Value>(&text)
+        && matches!(
+            body.get("error").and_then(|v| v.as_str()),
+            Some("EXPIRED_SESSION" | "REVOKED_SESSION")
+        )
+    {
+        return Err(EbError::expired());
+    }
     if status.is_client_error() || status.is_server_error() {
         return Err(failed(match report {
             Report::Body => text,
@@ -373,6 +385,12 @@ struct SessionResponse {
     status: Option<String>,
     accounts: Option<Vec<String>>,
     aspsp: Option<SessionAspsp>,
+    access: Option<SessionAccess>,
+}
+
+#[derive(Deserialize)]
+struct SessionAccess {
+    valid_until: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -381,7 +399,7 @@ struct SessionAspsp {
 }
 
 enum SessionAccounts {
-    Accounts(Vec<String>, Scope),
+    Accounts(Vec<String>, Scope, Option<DateTime<Utc>>),
     Pending,
     AuthorizedEmpty,
 }
@@ -389,7 +407,7 @@ enum SessionAccounts {
 /// The outcome of fetching account balances for an Enable Banking session.
 #[derive(Debug)]
 pub enum FetchedBalances {
-    Accounts(Vec<AccountData>),
+    Accounts(Vec<AccountData>, Option<DateTime<Utc>>),
     /// The session is not yet AUTHORIZED and returned no accounts after polling.
     Pending,
     /// The session is AUTHORIZED yet still returned zero accounts after polling
@@ -414,6 +432,20 @@ async fn session_accounts(state: &AppState, session_id: &str) -> Result<SessionA
         )
         .await?;
         let status = session.as_ref().and_then(|s| s.status.clone());
+        let until = session
+            .as_ref()
+            .and_then(|s| s.access.as_ref())
+            .and_then(|a| a.valid_until.as_ref())
+            .and_then(|v| v.parse::<DateTime<Utc>>().ok());
+        // A terminal response can still list the old uids. Stop before asking
+        // for account details, even when the list is nonempty.
+        if matches!(
+            status.as_deref(),
+            Some("EXPIRED" | "REVOKED" | "CLOSED" | "CANCELLED" | "INVALID")
+        ) || until.is_some_and(|end| end <= state.clock.now())
+        {
+            return Err(EbError::expired());
+        }
         last_authorized = status
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("AUTHORIZED"));
@@ -427,7 +459,7 @@ async fn session_accounts(state: &AppState, session_id: &str) -> Result<SessionA
                 status.as_deref().unwrap_or("null")
             );
             let scope = Scope::of_aspsp(session.aspsp.as_ref().and_then(|a| a.name.as_deref()));
-            return Ok(SessionAccounts::Accounts(accounts, scope));
+            return Ok(SessionAccounts::Accounts(accounts, scope, until));
         }
         tracing::info!(
             "Session {} has no accounts yet (attempt {attempt}/{SESSION_ATTEMPTS}, status={})",
@@ -491,8 +523,9 @@ pub async fn fetch_balances(
     session_id: &str,
 ) -> Result<FetchedBalances, EbError> {
     match session_accounts(state, session_id).await? {
-        SessionAccounts::Accounts(accounts, scope) => Ok(FetchedBalances::Accounts(
+        SessionAccounts::Accounts(accounts, scope, until) => Ok(FetchedBalances::Accounts(
             balances::resolve(&Http { state }, &accounts, scope).await?,
+            until,
         )),
         SessionAccounts::Pending => Ok(FetchedBalances::Pending),
         SessionAccounts::AuthorizedEmpty => Ok(FetchedBalances::AuthorizedEmpty),

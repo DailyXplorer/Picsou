@@ -1852,6 +1852,7 @@
       "wiseJarsOpen": "Open Wise Jars",
       "proDescription": "Business accounts",
       "add": "Add a bank",
+      "consentUntil": "Access authorised until {{date}}",
       "noAccountsShort": "The bank shared no account with Picsou. Reconnect and tick the accounts to share on your bank's screen."
     },
     "tr": {

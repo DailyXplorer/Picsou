@@ -470,7 +470,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
           status: noAccounts ? 'NO_ACCOUNTS' : b.status,
           lastSyncedAt: b.lastSyncedAt,
           syncId: b.id,
-          needsReauth: noAccounts,
+          needsReauth: noAccounts || b.status === 'EXPIRED',
         })
       })
   }
@@ -618,9 +618,9 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
             onSettled: clearSyncing,
             onSuccess: clearRowError,
             onError: (err: unknown) => {
-              // Refetching `/sync/status` transitions the row to `NO_ACCOUNTS`, which already
-              // renders the no-accounts note (`useNoAccountsMessageKey`) — avoid duplicating it in `rowErrors`.
-              if (extractTypedErrorCode(err) === 'ENABLE_BANKING_NO_ACCOUNTS') {
+              // The refreshed connection already explains why a new consent is needed.
+              const code = extractTypedErrorCode(err)
+              if (code === 'ENABLE_BANKING_NO_ACCOUNTS' || code === 'ENABLE_BANKING_SESSION_EXPIRED') {
                 clearRowError()
               } else {
                 setRowErrors(prev => ({ ...prev, [connection.id]: formatGeneric(err) }))
@@ -970,9 +970,9 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
               const badge = statusBadge(connection.status, isTr, isRevolut, t)
               const manualInfo = isTr ? t('sync.all.trManualInfo') : revolutNeedsEnrolment ? t('sync.all.revolutManualInfo') : null
               const bankNeedsReconnect = connection.providerType === 'bank'
-                && (connection.status === 'FAILED' || connection.status === 'NO_ACCOUNTS')
+                && (connection.status === 'FAILED' || connection.needsReauth)
                 && connection.syncId !== undefined
-              const canSync = !(connection.providerType === 'bank' && connection.status === 'NO_ACCOUNTS')
+              const canSync = !(connection.providerType === 'bank' && connection.needsReauth)
               return (
                 <li key={connection.id} className="flex flex-col gap-3 border-b border-[var(--color-border)] py-4 first:pt-0 last:border-b-0 last:pb-0">
                   {/* Centred: a row with one line of text sits level with its disc and button. On a

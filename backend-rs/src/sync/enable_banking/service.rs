@@ -160,6 +160,7 @@ async fn complete_connection_inner(
     .await?;
     match link_session(state, requisition.clone(), &session_id).await {
         Ok(responses) => Ok(responses),
+        Err(e) if e.is_expired() => Err(e),
         Err(e) => {
             let persisted_code =
                 matches!(&e, EbError::Sync(sync) if sync.code == Some(error::NO_ACCOUNTS))
@@ -190,8 +191,10 @@ async fn link_session(
     mut requisition: Requisition,
     session_id: &str,
 ) -> Result<Vec<serde_json::Value>, EbError> {
-    let data = match connector::fetch_balances(state, session_id).await? {
-        FetchedBalances::Accounts(data) if !data.is_empty() => data,
+    requisition.requisition_id = session_id.to_owned();
+    requisition.oauth_state = None;
+    let data = match read_consent(state, &mut requisition).await? {
+        FetchedBalances::Accounts(data, _) if !data.is_empty() => data,
         FetchedBalances::AuthorizedEmpty => {
             tracing::warn!(
                 "Enable Banking requisition {} ({}) is AUTHORIZED with no accounts during completion — stopping automatic retries until reconnected",
@@ -200,7 +203,7 @@ async fn link_session(
             );
             return Err(EbError::no_accounts());
         }
-        FetchedBalances::Pending | FetchedBalances::Accounts(_) => {
+        FetchedBalances::Pending | FetchedBalances::Accounts(_, _) => {
             requisitions::mark_failed(
                 &state.db,
                 requisition.id,
@@ -221,8 +224,6 @@ async fn link_session(
     let mut tx = state.db.begin().await?;
     let responses = upsert_all(state, &mut tx.as_handle(), &data, &requisition, asked).await?;
     let now = state.clock.now();
-    requisition.requisition_id = session_id.to_owned();
-    requisition.oauth_state = None;
     requisition.status = RequisitionStatus::Linked;
     requisition.error_code = None;
     requisition.last_synced_at = Some(now);
@@ -251,11 +252,52 @@ pub async fn list_countries(state: &AppState) -> Result<Vec<String>, EbError> {
 }
 
 pub async fn all_requisitions(state: &AppState, member_id: i64) -> AppResult<Vec<Requisition>> {
-    Ok(requisitions::find_all_by_member(&state.db, member_id).await?)
+    let mut rows = requisitions::find_all_by_member(&state.db, member_id).await?;
+    let now = state.clock.now();
+    for row in &mut rows {
+        if row.expired(now) {
+            row.status = RequisitionStatus::Expired;
+            row.error_code = None;
+        }
+    }
+    Ok(rows)
 }
 
-/// Refetches the accounts of a requisition with its stored session id. A SyncException marks it
-/// FAILED, and that status is kept.
+/// All entry points honour the same deadline. A missing date never invents
+/// an expiry, and a temporary outage leaves the last known deadline intact.
+async fn read_consent(state: &AppState, req: &mut Requisition) -> Result<FetchedBalances, EbError> {
+    let mut result = if req.expired(state.clock.now()) {
+        Err(EbError::expired())
+    } else {
+        connector::fetch_balances(state, &req.requisition_id).await
+    };
+    match &mut result {
+        Ok(FetchedBalances::Accounts(accounts, end)) => {
+            req.consent_valid_until = (*end).or(req.consent_valid_until);
+            // Reconnect keeps the local requisition. Never link another member,
+            // another consent or a different currency on a provider hash alone.
+            for account in accounts {
+                if let Some(key) = &mut account.savings_key {
+                    use sha2::{Digest, Sha256};
+                    *key = hex::encode(
+                        Sha256::new()
+                            .chain_update(req.member_id.to_be_bytes())
+                            .chain_update(req.id.to_be_bytes())
+                            .chain_update(key.as_bytes())
+                            .finalize(),
+                    );
+                }
+            }
+        }
+        Err(e) if e.is_expired() => {
+            requisitions::mark_expired(&state.db, req, state.clock.now()).await?;
+        }
+        _ => {}
+    }
+    result
+}
+
+/// Refetch the accounts with the stored session id.
 pub async fn retry_sync(
     state: &AppState,
     id: i64,
@@ -278,8 +320,9 @@ async fn retry_sync_inner(
         req.id
     );
     ensure_logo_url(state, &mut req).await;
-    let fetched = match connector::fetch_balances(state, &req.requisition_id).await {
+    let fetched = match read_consent(state, &mut req).await {
         Ok(fetched) => fetched,
+        Err(e) if e.is_expired() => return Err(e),
         Err(EbError::Sync(e)) => {
             req.status = RequisitionStatus::Failed;
             req.error_code = None;
@@ -289,7 +332,7 @@ async fn retry_sync_inner(
         Err(other) => return Err(other),
     };
     let data = match fetched {
-        FetchedBalances::Accounts(data) if !data.is_empty() => data,
+        FetchedBalances::Accounts(data, _) if !data.is_empty() => data,
         FetchedBalances::AuthorizedEmpty if req.status != RequisitionStatus::Linked => {
             req.status = RequisitionStatus::Failed;
             req.error_code = Some(error::NO_ACCOUNTS.to_owned());
@@ -303,7 +346,7 @@ async fn retry_sync_inner(
         }
         FetchedBalances::Pending
         | FetchedBalances::AuthorizedEmpty
-        | FetchedBalances::Accounts(_) => {
+        | FetchedBalances::Accounts(_, _) => {
             let mut tx = state.db.begin().await?;
             mark_retryable_if_empty(&mut req, &[], "retry");
             requisitions::save(&mut tx, &req, state.clock.now()).await?;
@@ -349,7 +392,7 @@ async fn reconnect_inner(
         .await?
         .ok_or_else(requisitions::not_found)?;
     // A LINKED requisition holds a working session id that scheduled syncs still need.
-    if req.status == RequisitionStatus::Linked {
+    if req.status == RequisitionStatus::Linked && !req.expired(state.clock.now()) {
         return Err(EbError::sync(
             "This bank connection is still active. Use sync/retry instead, or delete it to start over.",
         ));
@@ -372,6 +415,7 @@ async fn reconnect_inner(
     })?;
     req.auth_link = Some(result.auth_link.clone());
     req.status = RequisitionStatus::Created;
+    req.consent_valid_until = None;
     req.error_code = None;
     req.oauth_state = Some(nonce);
     requisitions::save(&state.db, &req, state.clock.now()).await?;
@@ -394,6 +438,23 @@ pub async fn delete_requisition(state: &AppState, id: i64, member_id: i64) -> Ap
     Ok(())
 }
 
+/// Retire known deadlines before a scheduled batch, without another request.
+async fn current_consents(
+    state: &AppState,
+    rows: Vec<Requisition>,
+) -> sqlx::Result<Vec<Requisition>> {
+    let mut current = Vec::new();
+    let now = state.clock.now();
+    for row in rows {
+        if row.expired(now) {
+            requisitions::mark_expired(&state.db, &row, now).await?;
+        } else {
+            current.push(row);
+        }
+    }
+    Ok(current)
+}
+
 /// SyncService.retryFailedReporting: retries every retryable FAILED requisition of the member.
 pub async fn retry_failed_reporting(state: &AppState, member_id: i64) -> SourceSyncResult {
     let failed_before = state.clock.now() - RETRY_COOLDOWN;
@@ -404,6 +465,10 @@ pub async fn retry_failed_reporting(state: &AppState, member_id: i64) -> SourceS
             Ok(failed) => failed,
             Err(e) => return unexpected(RETRY_SOURCE, member_id, &e),
         };
+    let failed = match current_consents(state, failed).await {
+        Ok(rows) => rows,
+        Err(e) => return unexpected(RETRY_SOURCE, member_id, &e),
+    };
     if failed.is_empty() {
         return result(
             RETRY_SOURCE,
@@ -446,6 +511,10 @@ pub async fn resync_all_reporting(state: &AppState, member_id: i64) -> SourceSyn
         Ok(linked) => linked,
         Err(e) => return unexpected(SOURCE, member_id, &e),
     };
+    let linked = match current_consents(state, linked).await {
+        Ok(rows) => rows,
+        Err(e) => return unexpected(SOURCE, member_id, &e),
+    };
     if linked.is_empty() {
         return result(
             SOURCE,
@@ -456,6 +525,10 @@ pub async fn resync_all_reporting(state: &AppState, member_id: i64) -> SourceSyn
     let mut had_failure = false;
     for mut req in linked {
         if let Err(e) = resync_one(state, &mut req).await {
+            if e.is_expired() {
+                had_failure = true;
+                continue;
+            }
             req.status = RequisitionStatus::Failed;
             req.error_code = None;
             if let Err(save) = requisitions::save(&state.db, &req, state.clock.now()).await {
@@ -482,11 +555,11 @@ async fn resync_one(state: &AppState, req: &mut Requisition) -> Result<(), EbErr
 
 async fn resync_one_inner(state: &AppState, req: &mut Requisition) -> Result<(), EbError> {
     ensure_logo_url(state, req).await;
-    let data = match connector::fetch_balances(state, &req.requisition_id).await? {
-        FetchedBalances::Accounts(data) if !data.is_empty() => data,
+    let data = match read_consent(state, req).await? {
+        FetchedBalances::Accounts(data, _) if !data.is_empty() => data,
         FetchedBalances::Pending
         | FetchedBalances::AuthorizedEmpty
-        | FetchedBalances::Accounts(_) => {
+        | FetchedBalances::Accounts(_, _) => {
             let mut tx = state.db.begin().await?;
             mark_retryable_if_empty(req, &[], "resync");
             requisitions::save(&mut tx, req, state.clock.now()).await?;
@@ -604,11 +677,11 @@ async fn resync_latest(
     .next()
     .ok_or_else(|| EbError::sync("No linked session found to refresh."))?;
     ensure_logo_url(state, &mut req).await;
-    let data = match connector::fetch_balances(state, &req.requisition_id).await? {
-        FetchedBalances::Accounts(data) if !data.is_empty() => data,
+    let data = match read_consent(state, &mut req).await? {
+        FetchedBalances::Accounts(data, _) if !data.is_empty() => data,
         FetchedBalances::Pending
         | FetchedBalances::AuthorizedEmpty
-        | FetchedBalances::Accounts(_) => {
+        | FetchedBalances::Accounts(_, _) => {
             let mut tx = state.db.begin().await?;
             mark_retryable_if_empty(&mut req, &[], "refresh");
             requisitions::save(&mut tx, &req, state.clock.now()).await?;
@@ -1086,6 +1159,29 @@ async fn match_account(
         if deleted_uid || deleted_iban {
             return Ok(Stored::Deleted);
         }
+        // Only a unique prior match can take over a new uid. A conflicting
+        // IBAN is stronger evidence than an identification hash.
+        if existing.is_none()
+            && let Some(key) = &data.savings_key
+        {
+            let ids: Vec<(i64, bool, Option<String>)> = crate::db::query_as(
+                "SELECT id, deleted_at IS NOT NULL, iban FROM account \
+                 WHERE member_id = $1 AND currency = $2 AND eb_savings_key = $3 LIMIT 2",
+            )
+            .bind(member_id)
+            .bind(currency)
+            .bind(key)
+            .fetch_all(&mut *conn)
+            .await?;
+            if let [(id, deleted, previous)] = ids.as_slice()
+                && !matches!((iban, previous.as_deref()), (Some(a), Some(b)) if a != b)
+            {
+                if *deleted {
+                    return Ok(Stored::Deleted);
+                }
+                existing = accounts::find_by_id_and_member(&mut *conn, *id, member_id).await?;
+            }
+        }
     }
     Ok(match existing {
         Some(account) if account.is_manual => Stored::Manual,
@@ -1187,6 +1283,14 @@ async fn upsert_account(
             accounts::insert(&mut *conn, &draft, now).await?
         }
     };
+    if let Some(key) = &data.savings_key {
+        crate::db::query("UPDATE account SET eb_savings_key = $1 WHERE id = $2 AND member_id = $3")
+            .bind(key)
+            .bind(account.id)
+            .bind(member_id)
+            .execute(&mut *conn)
+            .await?;
+    }
     // The response carries the balance as the provider sent it, not as the column rescaled it; a
     // balance left as is answers with the stored one, and a new account without one with zero.
     let account = Account {

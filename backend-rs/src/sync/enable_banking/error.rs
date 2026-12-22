@@ -5,6 +5,7 @@ use http::StatusCode;
 use crate::error::AppError;
 
 pub const NOT_CONFIGURED: &str = "ENABLE_BANKING_NOT_CONFIGURED";
+pub const EXPIRED: &str = "ENABLE_BANKING_SESSION_EXPIRED";
 pub const NO_ACCOUNTS: &str = "ENABLE_BANKING_NO_ACCOUNTS";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,17 @@ impl EbError {
             message: message.into(),
             code: Some(NOT_CONFIGURED),
         })
+    }
+
+    pub fn expired() -> Self {
+        Self::Sync(SyncError {
+            message: "Bank access has ended. Reconnect to continue syncing.".to_owned(),
+            code: Some(EXPIRED),
+        })
+    }
+
+    pub fn is_expired(&self) -> bool {
+        matches!(self, Self::Sync(e) if e.code == Some(EXPIRED))
     }
 
     pub fn no_accounts() -> Self {

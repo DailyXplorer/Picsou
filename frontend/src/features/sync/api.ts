@@ -107,6 +107,7 @@ export const bankSyncApi = {
           requisitionId: string
           institutionId: string
           institutionName: string
+          consentValidUntil?: string
           status: string
           errorCode?: string | null
           authLink: string | null

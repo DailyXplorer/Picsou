@@ -24,7 +24,7 @@ import {
 } from '@phosphor-icons/react'
 import { extractTypedErrorCode } from '@/lib/connector-report'
 import { extractErrorMessage, formatApiError } from '@/lib/errors'
-import { isHttpUrl } from '@/lib/utils'
+import { formatDateTime, isHttpUrl } from '@/lib/utils'
 import {
   useBankSyncStatus,
   useCompleteBankSync,
@@ -233,6 +233,10 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
         onSuccess: () => retryErr.setError(null),
         onError: (err: unknown) => {
           const errorCode = extractTypedErrorCode(err)
+          if (errorCode === 'ENABLE_BANKING_SESSION_EXPIRED') {
+            retryErr.setError(null)
+            return
+          }
           const message = errorCode === NO_ACCOUNTS_CODE
             ? t(noAccountsKey)
             : formatApiError(err, t, 'sync.banks.callbackError')
@@ -364,7 +368,7 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
                     (reconnectMutation.isPending && reconnectMutation.variables === conn.id) ||
                     reconnectingWindowId === conn.id
                   const failed = conn.status === 'FAILED' && !isNoAccounts
-                  // An expired consent (PSD2 lasts 180 days) only comes back by signing in again.
+                  // Only the bank can say how long this member's consent lasts.
                   const expired = conn.status === 'EXPIRED'
 
                   return (
@@ -380,6 +384,11 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
                             <span aria-hidden className="flex"><StatusDot variant={statusDotVariant(displayStatus)} label={statusLabel} /></span>
                             <Text type="supporting" color="secondary">{statusLabel}</Text>
                           </span>
+                          {conn.status === 'LINKED' && conn.consentValidUntil && (
+                            <Text type="supporting" color="secondary">
+                              {t('sync.banks.consentUntil', { date: formatDateTime(conn.consentValidUntil) })}
+                            </Text>
+                          )}
                         </div>
                         {/* Removing is not a failure: a quiet button, the dialog asks before. */}
                         <Button

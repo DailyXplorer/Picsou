@@ -345,10 +345,21 @@ capped at 180 days (EBA RTS 2022/2360 lets account information run 180 days with
 authentication). Without a usable maximum, or when the catalog cannot be read, it asks 90 days as
 before. The same lookup gives the logo at `initiate` and the length at `reconnect`.
 
+When a read returns accounts, Picsou remembers the session deadline
+(`access.valid_until`) supplied by [Enable Banking](https://enablebanking.com/docs/api/reference/).
+The bank list shows this date while the connection is active. A missing date
+leaves the last known one in place. The catalogue maximum alone never sets it.
+
+After that deadline, or when the provider explicitly ends a session, Picsou
+shows Reconnect and stops unattended retries. An outage, a generic HTTP 401
+or text in an error message does not establish expiry. A new consent starts
+without the old deadline and keeps the existing accounts. None of these
+checks renews the authorisation or enables a new provider.
+
 1. **CREATED** -- `SyncService.initiateConnection()` calls the port and stores a `Requisition` with `authLink`.
 2. **LINKED** -- `SyncService.completeConnection()` exchanges the OAuth callback code, fetches balances, upserts at least one account, and marks the requisition as LINKED. Immediately after a successful exchange, `RequisitionLifecycleWriter` commits the `session_id` and clears the spent OAuth nonce in an independent `REQUIRES_NEW` transaction. A later fetch or account-upsert rollback therefore cannot restore the stale authorization id.
 3. **FAILED** -- If the code exchange, balance fetch, or account upsert fails, or if Enable Banking returns zero accounts after polling, the requisition is marked FAILED (preserving the session id when the code was already exchanged) so `retrySync()` can retry later. When the session is `AUTHORIZED` with zero accounts after the polling window (`SESSION_ATTEMPTS = 3`), on completion or on retry of a non-`LINKED` requisition, the requisition is instead marked `FAILED` with `error_code = 'ENABLE_BANKING_NO_ACCOUNTS'` (`V158__requisition_error_code.sql` / SQLite `V5__requisition_error_code.sql`), and the endpoint answers HTTP 422 with that typed error code. Automatic retries skip it until the user reconnects.
-4. **Reconnect** -- `POST /api/sync/{id}/reconnect` (`SyncService.reconnect()`) re-initiates the OAuth flow **on the existing requisition** for the cases a retry can never fix: a failed code exchange (the stored id is an authorization id, not a session), an expired/revoked PSD2 consent (up to 180 days, see below), or an `ENABLE_BANKING_NO_ACCOUNTS` connection after linking accounts in the Enable Banking Control Panel. Status returns to CREATED with a fresh `authLink` and `error_code` is cleared; accounts survive because `upsertAccount` matches on `externalAccountId`. **Refused for LINKED requisitions** — overwriting a working session id with an unconsumed authorization id would break scheduled syncs if the user abandons the new OAuth flow. Exposed in the UI as a "Reconnect" button on FAILED, EXPIRED and `ENABLE_BANKING_NO_ACCOUNTS` connections (`BankSyncTab`, where an expired consent offers neither a retry nor a problem report, and `SyncAllModal`). Rate-limited like `/initiate` (it triggers an outbound EB `/auth` call), on its own `ip + endpoint` bucket — as is `/complete`, whose `exchangeCode` + `fetchBalances` also hit the provider.
+4. **Reconnect** -- `POST /api/sync/{id}/reconnect` (`SyncService.reconnect()`) re-initiates the OAuth flow **on the existing requisition** for the cases a retry can never fix: a failed code exchange (the stored id is an authorization id, not a session), an expired/revoked PSD2 consent (up to 180 days, see below), or an `ENABLE_BANKING_NO_ACCOUNTS` connection after linking accounts in the Enable Banking Control Panel. Status returns to CREATED with a fresh `authLink` and `error_code` is cleared; accounts survive because `upsertAccount` matches on `externalAccountId`. **Refused for LINKED requisitions whose deadline has not passed** — overwriting a working session id with an unconsumed authorization id would break scheduled syncs if the user abandons the new OAuth flow. Exposed in the UI as a "Reconnect" button on FAILED, EXPIRED and `ENABLE_BANKING_NO_ACCOUNTS` connections (`BankSyncTab`, where an expired consent offers neither a retry nor a problem report, and `SyncAllModal`). Rate-limited like `/initiate` (it triggers an outbound EB `/auth` call), on its own `ip + endpoint` bucket — as is `/complete`, whose `exchangeCode` + `fetchBalances` also hit the provider.
 
 Every public method of `EnableBankingBankConnector` maps **all** provider failures (HTTP errors, timeouts, connection errors) to `SyncException`, keeping the external-error contract stable. `completeConnection()` additionally catches arbitrary runtime failures from account persistence, marks the requisition retryable through the independent lifecycle writer, and lets its main transaction roll back partial account/snapshot work.
 
@@ -959,8 +970,15 @@ Because the text fields (Application ID + Redirect URI) live in Postgres while t
 - **Both providers are optional**: The app starts fine without either. No `BankConnectorPort` bean is required at startup.
 - **Enable Banking uid instability.** EB 0.16.4 changed the account uid derivation for ASPSPs that
   don't expose per-account currency. Picsou first matches the current uid, then uses currency-aware
-  IBAN matching and uid refresh after a rotation; if neither key matches, it may be treated as a new
-  account after an EB provider upgrade. This is tracked by `V46__account_iban.sql`.
+  IBAN matching and uid refresh after a rotation. For a bank-declared savings
+  account, the last fallback uses the provider’s stable `identification_hash`
+  within the same member, connection and currency. It requires a complete
+  account description list, a unique identifier and no conflicting IBAN.
+  The database keeps a connection-specific digest. An existing passbook
+  needs one successful read with this identifier before the uid changes.
+  Without a reliable match a new account can still appear. The feature
+  cannot import a passbook the bank does not share.
+  PostgreSQL V177 and SQLite V24 add the optional digest and deadline.
 - **A business bank in the list can still fail at authorization**: Enable Banking
   lets an ASPSP declare `required_psu_headers` that must accompany `/auth`.
   Picsou does not send them, so a business bank may now be *findable* yet fail

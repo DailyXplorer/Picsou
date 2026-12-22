@@ -66,6 +66,8 @@ pub struct BalanceAmount {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountData {
     pub external_id: String,
+    /// Only unique, bank-declared savings identifiers can survive a uid change.
+    pub(super) savings_key: Option<String>,
     pub name: Option<String>,
     pub iban: Option<String>,
     pub currency: Option<String>,
@@ -202,6 +204,14 @@ pub(super) async fn resolve<F: AccountFetch>(
         complete: details_complete,
         scope,
     };
+    // Count before requesting balances. A sibling that failed its balance
+    // read can still make a proposed savings identity ambiguous.
+    let mut key_counts = HashMap::new();
+    for (_, details) in &details_by_account {
+        if let Some(key) = details.as_ref().and_then(savings_key) {
+            *key_counts.entry(key.to_owned()).or_insert(0) += 1;
+        }
+    }
     let mut candidates_by_account: Vec<(String, Candidates)> = Vec::new();
     for (uid, details) in details_by_account {
         let response = fetch.balances(&uid).await;
@@ -214,7 +224,12 @@ pub(super) async fn resolve<F: AccountFetch>(
     let mut fetched = Vec::new();
     for (uid, c) in &candidates_by_account {
         match account_data(uid, c, &candidates_by_account, ownership_complete) {
-            Ok(data) => fetched.push(data),
+            Ok(mut data) => {
+                data.savings_key = data
+                    .savings_key
+                    .filter(|key| details_complete && key_counts.get(key) == Some(&1));
+                fetched.push(data);
+            }
             Err(e) => skip(uid, e, &mut failures),
         }
     }
@@ -322,6 +337,7 @@ fn account_data(
     ]);
     Ok(AccountData {
         external_id: uid.to_owned(),
+        savings_key: details.and_then(savings_key).map(str::to_owned),
         name: Some(details.map_or_else(|| "Account".to_owned(), account_name)),
         iban: iban_of(details),
         currency,
@@ -395,6 +411,7 @@ fn card_data(
     };
     Ok(AccountData {
         external_id: uid.to_owned(),
+        savings_key: None,
         legacy_name: (account_name != card_name).then_some(account_name),
         name: Some(card_name),
         iban: iban_of(Some(details)),
@@ -447,6 +464,17 @@ fn account_type_of(details: &AccountDetails) -> AccountType {
     } else {
         AccountType::Checking
     }
+}
+
+fn savings_key(details: &AccountDetails) -> Option<&str> {
+    if account_type_of(details) != AccountType::Savings {
+        return None;
+    }
+    details
+        .identification_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
 }
 
 fn has_cash_account_type(details: &AccountDetails, code: &str) -> bool {
@@ -992,6 +1020,7 @@ mod tests {
                 card,
                 AccountData {
                     external_id: "a".into(),
+                    savings_key: None,
                     name: Some(name.into()),
                     iban: None,
                     currency: Some("EUR".into()),

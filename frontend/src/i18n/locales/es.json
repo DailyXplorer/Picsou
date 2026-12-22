@@ -1467,6 +1467,7 @@
       "wiseJarsOpen": "Abrir Wise Jars",
       "proDescription": "Cuentas de empresa",
       "add": "Añadir un banco",
+      "consentUntil": "Acceso autorizado hasta el {{date}}",
       "noAccountsShort": "El banco no compartió ninguna cuenta con Picsou. Vuelva a conectarse y marque las cuentas que compartir en la pantalla de su banco."
     },
     "tr": {

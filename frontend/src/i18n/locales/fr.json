@@ -1852,6 +1852,7 @@
       "wiseJarsOpen": "Ouvrir Wise Jars",
       "proDescription": "Comptes professionnels",
       "add": "Ajouter une banque",
+      "consentUntil": "Autorisation valable jusqu’au {{date}}",
       "noAccountsShort": "La banque n'a partagé aucun compte avec Picsou. Reconnectez-vous et cochez les comptes à partager sur l'écran de votre banque."
     },
     "tr": {
