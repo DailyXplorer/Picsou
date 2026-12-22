@@ -24,6 +24,7 @@ import { SourceDisc } from '@/components/shared/AddAccountSourceList'
 import {
   ArrowsClockwise,
   ArrowSquareOut,
+  ClockCounterClockwise,
   Bank,
   Coins,
   Wallet,
@@ -68,6 +69,7 @@ import {
 import { useAccounts } from '@/features/accounts/hooks'
 import { formatDateTime, formatSince, isHttpUrl } from '@/lib/utils'
 import type { Account, SidecarSessionStatus } from '@/types/api'
+import { SyncHistory } from './SyncHistory'
 import { ConnectorDiagnostic } from './ConnectorDiagnostic'
 import type { SidecarProviderId } from '@/features/sync/providers'
 import { extractTypedErrorCode, sanitizeConnectorErrorCode, SIDECAR_PROVIDER_TO_CONNECTOR_ID } from '@/lib/connector-report'
@@ -291,6 +293,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
   const queryClient = useQueryClient()
   const desktopMode = useAppStore((s) => s.desktopMode)
   const noAccountsKey = useNoAccountsMessageKey()
+  const [historyOpen, setHistoryOpen] = useState(false)
   const [reconnectingBankWindowId, setReconnectingBankWindowId] = useState<number | null>(null)
 
   // Queries
@@ -905,21 +908,43 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     return max == null ? digits : digits.slice(0, max)
   }
 
+  if (open && historyOpen) {
+    const closeHistory = (value: boolean) => {
+      if (!value) setHistoryOpen(false)
+      onOpenChange(value)
+    }
+    return (
+      <Dialog isOpen={open} onOpenChange={closeHistory} width={560} padding={6} purpose="info">
+        <SyncHistory
+          providers={sessionProviders}
+          onBack={() => setHistoryOpen(false)}
+          onClose={() => closeHistory(false)}
+        />
+      </Dialog>
+    )
+  }
+
   return (
     <Dialog isOpen={open} onOpenChange={onOpenChange} width={560} padding={6} purpose="info">
       <DialogLayout
         title={t('sync.all.title')}
         onClose={() => onOpenChange(false)}
-        footer={connections.length > 0 && (
+        footer={(
           <DialogActions>
             <Button
+              label={t('sync.history.open')}
+              icon={<Icon icon={ClockCounterClockwise} />}
+              variant="ghost"
+              onClick={() => setHistoryOpen(true)}
+            />
+            {connections.length > 0 && <Button
               label={t('sync.all.syncAll')}
               variant="primary"
               icon={<Icon icon={ArrowsClockwise} />}
               isLoading={isSyncAll}
               isDisabled={isLoading || !hasBatchSyncable}
               onClick={handleSyncAll}
-            />
+            />}
           </DialogActions>
         )}
       >

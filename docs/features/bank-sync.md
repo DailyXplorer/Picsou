@@ -481,6 +481,27 @@ during import with synthetic fixtures. A supported refresh may rotate tokens
 during an import. A CAPTCHA or mobile approval belongs in the interactive
 flow. Never send an approval request as part of a scheduled check.
 
+#### Direct sync history
+
+Open **Sync** and select **History**. Choose a bank to see its most recent
+recorded success and events, newest first. The list includes manual and scheduled
+imports from the shared session template, La Banque Postale, DEGIRO and Revolut.
+It does not include aggregators, wallets or file imports.
+
+- A sign-in starts a new observation period. An older installation can have
+  a valid connection without a known start time.
+- A renewal means Picsou saved changed session state. The next event can still
+  be a failed read. Only a committed import counts as a successful sync.
+- A failure shows the most precise known step. A generic read failure leaves
+  the cause open. Reconnect when the connector explicitly requests it.
+- Elapsed time runs from the observed sign-in to the event. An expiry reported
+  at the next check does not reveal the instant the bank ended access.
+
+Picsou keeps the [last 30 events per direct connector](../decisions/2026-12-22-sync-history.md)
+in the instance database. Clearing the history affects only the current member
+and leaves accounts, transactions and sign-ins in place. A later sync can add
+new events. Diagnostics do not cause any extra bank requests.
+
 #### Registering a connector for background sync
 
 Use the [shared import path](../decisions/2026-12-14-scheduled-sidecars.md).

@@ -1399,6 +1399,30 @@
     "loanTermsFailed": "El préstamo se ha creado, pero sus condiciones no se han guardado: introdúcelas desde su página."
   },
   "sync": {
+    "history": {
+      "open": "Historial",
+      "title": "Historial de sincronización",
+      "lastSuccess": "Última sincronización correcta el {{date}}",
+      "limit": "Picsou guarda los últimos 30 eventos de cada conexión directa. Las duraciones indican el tiempo desde el inicio de sesión hasta cada comprobación.",
+      "empty": "Todavía no hay eventos. Aquí aparecerán las próximas sincronizaciones de conexiones directas.",
+      "unavailable": "No se pudo cargar el historial.",
+      "signedIn": "Sesión iniciada",
+      "renewed": "Sesión renovada",
+      "synced": "Sincronización completada",
+      "failed": "Error de sincronización",
+      "queue": "Cola de espera",
+      "session": "Comprobación de sesión",
+      "read": "Solicitud al banco",
+      "collection": "Recopilación de datos",
+      "import": "Importación en Picsou",
+      "reauth": "Vuelve a iniciar sesión",
+      "elapsed": "{{duration}} después del inicio de sesión",
+      "refresh": "Actualizar historial",
+      "clear": "Borrar historial",
+      "question": "¿Borrar los eventos de todos los bancos de este espacio? Se conservarán las conexiones, las cuentas y las operaciones.",
+      "confirm": "Borrar todo",
+      "clearError": "No se pudo borrar el historial."
+    },
     "failure": {
       "statusUnavailable": "No se ha podido comprobar la conexión. Vuelve a intentarlo para actualizar su estado.",
       "code": "Código técnico",

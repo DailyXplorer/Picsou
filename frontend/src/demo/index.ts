@@ -1532,6 +1532,8 @@ const DEMO_INSTITUTIONS = [
 // With everything on, a second connection has failed: retrying it fails again, as an expired
 // consent does, reconnecting sends to the bank, and deleting it takes it off the list.
 let demoFailedConnectionShown = DEMO_EVERYTHING
+handlers.set(key('GET', '/sync/history'), () => [])
+handlers.set(key('DELETE', '/sync/history'), () => null)
 handlers.set(key('GET', '/sync/status'), () =>
   demoFailedConnectionShown ? [...mockRequisitions, { ...everything.failedRequisition }] : mockRequisitions)
 if (DEMO_EVERYTHING) {

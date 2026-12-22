@@ -1,5 +1,6 @@
 import { api } from '@/lib/api-client'
 import { z } from 'zod'
+import { BANK_CONNECTOR_IDS, sanitizeConnectorErrorCode } from '@/lib/connector-report'
 import type {
   Account,
   YomoniConnectionStatus,
@@ -79,9 +80,27 @@ import type {
   WiseConnectionStatus,
 } from '@/types/api'
 
-// --- Bank Sync (Enable Banking) ---
+// --- Bank sync and direct connector history ---
+
+const historyEntry = z.object({
+  // Bricks uses the shared Rust importer but has no error-report form.
+  source: z.enum([...BANK_CONNECTOR_IDS, 'bricks'] as const),
+  at: z.string().datetime({ offset: true }),
+  startedAt: z.string().datetime({ offset: true }).nullable(),
+  kind: z.enum(['signedIn', 'renewed', 'synced', 'failed']),
+  stage: z.enum(['queue', 'session', 'read', 'collection', 'import']).nullable(),
+  code: z.string().nullable().transform(code =>
+    code === 'LOCAL_SESSION_MISSING' || code === 'REVOLUT_TIMEOUT' ? code : sanitizeConnectorErrorCode(code)),
+  needsReauth: z.boolean(),
+})
+
+export type SyncHistoryEntry = z.infer<typeof historyEntry>
 
 export const bankSyncApi = {
+  history: () => api.get<unknown>('/sync/history', { skipGlobalErrorRedirect: true })
+    .then(r => historyEntry.array().parse(r.data)),
+  clearHistory: () => api.delete('/sync/history', { skipGlobalErrorRedirect: true }),
+
   searchInstitutions: (query: string, country: string) =>
     api
       .get<Institution[]>('/sync/institutions', { params: { query, country }, skipGlobalErrorRedirect: true })
