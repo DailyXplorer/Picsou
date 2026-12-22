@@ -1785,11 +1785,12 @@
   },
   "sync": {
     "history": {
+      "all": "All",
       "open": "History",
       "title": "Sync history",
       "lastSuccess": "Last successful sync on {{date}}",
-      "limit": "Picsou keeps the last 30 events for each direct connector. Times show how long it had been since sign-in at each check.",
-      "empty": "No events yet. Future direct connector syncs will appear here.",
+      "limit": "Showing the 30 latest events. Select a bank to see its 30 latest events.",
+      "empty": "No events yet. Future syncs will appear here.",
       "unavailable": "Could not load history.",
       "signedIn": "Signed in",
       "renewed": "Session renewed",
@@ -2336,6 +2337,7 @@
     },
     "all": {
       "title": "Sync accounts",
+      "retryPlan": "Reload sync plan",
       "syncAll": "Sync all",
       "noConnections": "No active sync connections",
       "lastSuccess": "Last successful sync",

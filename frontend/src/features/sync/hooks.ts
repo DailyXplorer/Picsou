@@ -67,6 +67,16 @@ export function useSyncHistory() {
   return { history, clear }
 }
 
+export function useManualSyncPlan(open: boolean) {
+  return useQuery({
+    queryKey: syncKeys.plan(),
+    queryFn: bankSyncApi.plan,
+    enabled: open,
+    retry: false,
+    staleTime: 300_000,
+  })
+}
+
 export function useBankSyncStatus() {
   return useQuery({
     queryKey: syncKeys.banks(),

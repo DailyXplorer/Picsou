@@ -481,12 +481,29 @@ during import with synthetic fixtures. A supported refresh may rotate tokens
 during an import. A CAPTCHA or mobile approval belongs in the interactive
 flow. Never send an approval request as part of a scheduled check.
 
-#### Direct sync history
+#### Sync all
 
-Open **Sync** and select **History**. Choose a bank to see its most recent
-recorded success and events, newest first. The list includes manual and scheduled
-imports from the shared session template, La Banque Postale, DEGIRO and Revolut.
-It does not include aggregators, wallets or file imports.
+The Rust [member plan](../../backend-rs/src/sync/member_sync/plan.rs) lists
+sources in dispatch order. The scheduler runs this plan. The dashboard reads
+its manual steps and sign-in codes from `GET /api/sync/plan`. The internal
+retry pass and Finary's two-step import stay outside the batch. The UI skips
+unavailable, busy and interactive rows and calls each eligible manual route
+in that order. Jobs can finish out of order. Each route enforces its own
+member scope, rate limits and approval steps. If the plan fails to load or
+contains duplicates, reload it or use an individual button.
+
+Wise, IBKR and SimpleFIN share a stored-connection check. An explicit
+`REAUTH_REQUIRED` status stops scheduled retries. A temporary error leaves the
+next attempt eligible. A failed status lookup offers to check again.
+
+#### Sync history
+
+Open **Sync** and select **History**. **All** shows the newest 30 observations
+across sources. Choose a connector for its last recorded success and its own
+30 most recent events. Both manual and scheduled imports feed this view.
+It covers the direct connectors and the existing Wise, IBKR, SimpleFIN, Yomoni,
+Louve Invest and Enable Banking adapters. Several consents with one provider
+share a history. Their individual identifiers and start dates stay private.
 
 - A sign-in starts a new observation period. An older installation can have
   a valid connection without a known start time.
@@ -497,7 +514,7 @@ It does not include aggregators, wallets or file imports.
 - Elapsed time runs from the observed sign-in to the event. An expiry reported
   at the next check does not reveal the instant the bank ended access.
 
-Picsou keeps the [last 30 events per direct connector](../decisions/2026-12-22-sync-history.md)
+Picsou keeps the [last 30 events per connector](../decisions/2026-12-22-sync-history.md)
 in the instance database. Clearing the history affects only the current member
 and leaves accounts, transactions and sign-ins in place. A later sync can add
 new events. Diagnostics do not cause any extra bank requests.

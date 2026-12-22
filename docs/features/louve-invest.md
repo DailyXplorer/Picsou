@@ -1,6 +1,8 @@
 # Feature: Louve Invest SCPI sync
 
-> Last updated: 2026-11-18
+> Last updated: 2026-12-22
+
+[Sync history](bank-sync.md#sync-history) covers manual and scheduled imports. The history records a renewal only after Picsou saves changed session state. The portfolio import has its own outcome.
 
 ## Context
 

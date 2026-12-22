@@ -2,6 +2,7 @@ import type { QueryKey } from '@tanstack/react-query'
 
 export const syncKeys = {
   all: ['sync'] as const,
+  plan: () => [...syncKeys.all, 'plan'] as const,
   history: () => [...syncKeys.all, 'history'] as const,
   banks: () => [...syncKeys.all, 'banks'] as const,
   institutions: (q: string, country: string) => [...syncKeys.all, 'institutions', q, country] as const,

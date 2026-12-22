@@ -1,4 +1,4 @@
-# ADR: Keep direct sync history per member
+# ADR: Keep sync history per member
 
 > Date: 2026-12-22
 > Status: Proposed
@@ -11,6 +11,8 @@ status cannot explain both outcomes after the next job overwrites it.
 ## Decision
 
 Keep 30 observations per member and connector in the instance database.
+Use the same source identifiers and sign-in policy for the scheduled plan,
+the manual plan and history. Group retries under their original source.
 The Rust backend records each event after the relevant change commits.
 Only fixed connector names, event kinds, steps, recognised codes and times
 belong in the history. The member can clear all their observations.

@@ -1785,11 +1785,12 @@
   },
   "sync": {
     "history": {
+      "all": "Tout",
       "open": "Historique",
       "title": "Historique des synchronisations",
       "lastSuccess": "Dernière réussite le {{date}}",
-      "limit": "Les 30 derniers événements de chaque connecteur direct sont conservés dans Picsou. Les durées indiquent le temps écoulé au moment du contrôle.",
-      "empty": "Aucun événement pour le moment. Les prochaines synchronisations des connecteurs directs apparaîtront ici.",
+      "limit": "Les 30 derniers événements sont affichés. Sélectionnez une banque pour voir ses 30 derniers événements.",
+      "empty": "Aucun événement pour le moment. Les prochaines synchronisations apparaîtront ici.",
       "unavailable": "Impossible de charger l’historique.",
       "signedIn": "Connexion établie",
       "renewed": "Session renouvelée",
@@ -2336,6 +2337,7 @@
     },
     "all": {
       "title": "Synchroniser les comptes",
+      "retryPlan": "Recharger le plan de synchronisation",
       "syncAll": "Tout synchroniser",
       "noConnections": "Aucune connexion de synchronisation active",
       "lastSuccess": "Dernière synchronisation réussie",

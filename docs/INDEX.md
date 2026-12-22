@@ -114,7 +114,7 @@
 | 2026-12-14 | [Crowdfunding loans stored per account, read under `/api/accounts/{id}`](./decisions/2026-12-14-crowdfunding-loans.md) | Proposed |
 | 2026-12-16 | [Redesign the interface on Astryx, with Hubot Sans and Libre Franklin](./decisions/2026-12-16-astryx-redesign.md) | Active |
 | 2026-12-21 | [Run the SQLite app with optional bank services](./decisions/2026-12-21-single-container.md) | Active |
-| 2026-12-22 | [Keep direct sync history per member](./decisions/2026-12-22-sync-history.md) | Proposed |
+| 2026-12-22 | [Keep sync history per member](./decisions/2026-12-22-sync-history.md) | Proposed |
 
 ## Feature notes
 

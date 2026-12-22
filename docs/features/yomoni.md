@@ -1,6 +1,8 @@
 # Yomoni assurance-vie
 
-> Last updated: 2026-12-14
+> Last updated: 2026-12-22
+
+[Sync history](bank-sync.md#sync-history) covers manual and scheduled imports. A saved grant rotation and the subsequent import each have their own outcome.
 
 Open **Sync -> Brokerage & Savings -> Yomoni** (or **Add account -> Brokerage & Savings -> Yomoni**)
 and sign in with the email address and password used for the Yomoni customer

@@ -1,6 +1,8 @@
 # Feature: Interactive Brokers (IBKR) sync
 
-> Last updated: 2026-12-03
+> Last updated: 2026-12-22
+
+[Sync history](bank-sync.md#sync-history) covers manual and scheduled imports. After IBKR explicitly rejects a token, scheduled imports wait for a replacement. A temporary error still allows another attempt.
 
 ## Context
 

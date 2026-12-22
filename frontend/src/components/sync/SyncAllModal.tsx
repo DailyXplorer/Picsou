@@ -35,6 +35,7 @@ import {
 } from '@phosphor-icons/react'
 import {
   useBankSyncStatus,
+  useManualSyncPlan,
   useProviderStatus,
   useProviderSync,
   useCryptoExchangeStatuses,
@@ -121,6 +122,18 @@ type SyncConnection = {
   /** Its tab can log in again from stored credentials, so the row asks it to start at once. */
   canReconnect?: boolean
   offerSignIn?: boolean
+}
+
+// UI-specific aliases stay at the boundary. All other rows already use
+// the canonical source slug from the Rust schedule.
+function sourceId(type: SyncConnection['providerType']) {
+  switch (type) {
+    case 'bank': return 'enable-banking'
+    case 'tr': return 'trade-republic'
+    case 'exchange': return 'crypto-exchanges'
+    case 'wallet': return 'wallets'
+    default: return type
+  }
 }
 
 type SessionProvider = Pick<SyncConnection,
@@ -243,6 +256,43 @@ function SyncTime({ label, at }: { label: string, at: string }) {
   )
 }
 
+type StatusQuery = {
+  data: unknown
+  isError: boolean
+  error: unknown
+  refetch: () => Promise<unknown>
+}
+
+function unavailableStatus(query: StatusQuery) {
+  // A failed status GET gives no evidence that the bank wants a fresh login.
+  if (query.data != null || !query.isError) return undefined
+  return {
+    retryStatus: () => { void query.refetch() },
+    failureCode: extractTypedErrorCode(query.error),
+  }
+}
+
+function storedRow(
+  type: SessionProvider['type'],
+  name: string,
+  query: StatusQuery & {
+    isLoading: boolean
+    data?: { status: string | null; lastSyncedAt: string | null } & ({ connected: boolean } | { isActive: boolean })
+  },
+  ownsAccount?: SessionProvider['ownsAccount'],
+): SessionProvider {
+  const { data } = query
+  const reauth = data?.status === 'REAUTH_REQUIRED'
+  return {
+    type, name, provider: name, ownsAccount, reauth,
+    active: data != null && ('connected' in data ? data.connected : data.isActive),
+    isLoading: query.isLoading,
+    lastSyncedAt: data?.lastSyncedAt ?? null,
+    failed: reauth || data?.status === 'ERROR' || data?.status === 'FAILED',
+    ...unavailableStatus(query),
+  }
+}
+
 // Keep one mutation observer per bank. Sharing one observer across a batch would
 // only run the last mutate call's callbacks, leaving the other rows spinning.
 function useSidecarRow(
@@ -251,16 +301,14 @@ function useSidecarRow(
   provider: string | null = name,
   ownsAccount?: (account: Account) => boolean,
 ): SessionProvider {
-  const { data, isLoading, isError, error, refetch } = useProviderStatus(id)
+  const query = useProviderStatus(id)
+  const { data, isLoading, isError } = query
   const { mutate } = useProviderSync(id)
-  const unavailable = !data && isError
   const failed = data?.syncStatus === 'FAILED'
   return {
     type: SIDECAR_PROVIDER_TO_CONNECTOR_ID[id], name, provider, ownsAccount,
     active: data?.isActive === true,
     isLoading,
-    // A failed status GET gives no evidence that the bank wants a fresh login.
-    retryStatus: unavailable ? () => { void refetch() } : undefined,
     // A first import can fail before the connector has created a single account.
     hasSession: data != null && (data.syncStatus !== 'IDLE'
       || ('savedIdentifier' in data && data.savedIdentifier != null)),
@@ -268,8 +316,8 @@ function useSidecarRow(
     canReconnect: data != null && 'canReconnect' in data && data.canReconnect === true,
     ...sessionDates(data),
     failed,
-    failureCode: unavailable ? extractTypedErrorCode(error)
-      : failed ? sanitizeConnectorErrorCode(data.lastSyncError) : undefined,
+    failureCode: failed ? sanitizeConnectorErrorCode(data.lastSyncError) : undefined,
+    ...unavailableStatus(query),
     running: isJobRunning(data?.syncStatus),
     syncSidecar: mutate,
   }
@@ -297,18 +345,19 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
   const [reconnectingBankWindowId, setReconnectingBankWindowId] = useState<number | null>(null)
 
   // Queries
+  const plan = useManualSyncPlan(open)
   const { data: banks, isLoading: banksLoading } = useBankSyncStatus()
   const { data: exchanges, isLoading: exchangesLoading } = useCryptoExchangeStatuses()
   const { data: wallets, isLoading: walletsLoading } = useCryptoWallets()
   const { data: trStatus } = useTrSessionStatus()
   const { data: revolutStatus } = useRevolutStatus()
   const { data: finaryStatus } = useFinaryConnectionStatus()
-  const { data: degiroStatus } = useDegiroSessionStatus()
-  const { data: ibkrStatus } = useIbkrStatus()
-  const { data: simplefinStatus } = useSimplefinStatus()
-  const { data: yomoniStatus } = useYomoniStatus()
-  const { data: wiseStatus } = useWiseStatus()
-  const { data: louveStatus } = useLouveStatus()
+  const degiroStatus = useDegiroSessionStatus()
+  const ibkrStatus = useIbkrStatus()
+  const simplefinStatus = useSimplefinStatus()
+  const yomoniStatus = useYomoniStatus()
+  const wiseStatus = useWiseStatus()
+  const louveStatus = useLouveStatus()
   const { data: accounts } = useAccounts()
 
   // Show TR in modal if: there are active TR accounts, the session is active, or the session
@@ -339,52 +388,16 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     useSidecarRow('lbp', 'La Banque Postale'),
     useSidecarRow('bnp', 'BNP Paribas / Hello bank!', 'BNP Paribas'),
     useSidecarRow('bourseDirect', 'Bourse Direct'),
-    {
-      type: 'degiro' as const, name: 'DEGIRO', provider: 'DEGIRO',
-      active: degiroStatus?.isActive ?? false, lastSyncedAt: degiroStatus?.lastSyncedAt ?? null,
-      failed: degiroStatus?.status === 'FAILED',
-      // DEGIRO says so explicitly; the others only ever report an inactive session.
-      reauth: degiroStatus?.status === 'REAUTH_REQUIRED',
-    },
-    {
-      // `connected` stays true through a failed sync -- the Flex connection exists, it is the
-      // last run that broke -- so without `failed` an errored IBKR row would read as healthy.
-      type: 'ibkr' as const, name: 'Interactive Brokers', provider: 'Interactive Brokers',
-      active: ibkrStatus?.connected ?? false, lastSyncedAt: ibkrStatus?.lastSyncedAt ?? null,
-      failed: ibkrStatus?.status === 'ERROR' || ibkrStatus?.status === 'REAUTH_REQUIRED',
-      // A refused Flex token (expired, revoked or mistyped) only clears with a new one, pasted on the IBKR tab.
-      reauth: ibkrStatus?.status === 'REAUTH_REQUIRED',
-    },
-    {
-      type: 'simplefin' as const, name: 'SimpleFIN', provider: 'SimpleFIN',
-      active: simplefinStatus?.connected ?? false, lastSyncedAt: simplefinStatus?.lastSyncedAt ?? null,
-      failed: simplefinStatus?.status === 'ERROR',
-    },
-    {
-      type: 'yomoni' as const, name: 'Yomoni', provider: 'Yomoni',
-      active: yomoniStatus?.connected ?? false, lastSyncedAt: yomoniStatus?.lastSyncedAt ?? null,
-      failed: yomoniStatus?.status === 'ERROR' || yomoniStatus?.status === 'REAUTH_REQUIRED',
-      reauth: yomoniStatus?.status === 'REAUTH_REQUIRED',
-    },
-    {
-      type: 'wise' as const, name: 'Wise Jars', provider: 'Wise Jars',
-      active: wiseStatus?.connected ?? false, lastSyncedAt: wiseStatus?.lastSyncedAt ?? null,
-      failed: wiseStatus?.status === 'ERROR' || wiseStatus?.status === 'REAUTH_REQUIRED',
-      // A refused token only clears with a new one, pasted on the Wise Jars tab.
-      reauth: wiseStatus?.status === 'REAUTH_REQUIRED',
-    },
+    storedRow('degiro', 'DEGIRO', degiroStatus),
+    storedRow('ibkr', 'Interactive Brokers', ibkrStatus),
+    storedRow('simplefin', 'SimpleFIN', simplefinStatus),
+    storedRow('yomoni', 'Yomoni', yomoniStatus),
+    storedRow('wise', 'Wise Jars', wiseStatus),
     useSidecarRow('amex', 'American Express'),
     useSidecarRow('corum', 'CORUM', 'CORUM', a => a.scpi?.corumFundCode != null),
     useSidecarRow('sofidy', 'Sofidy', 'Sofidy', a => a.scpi?.sofidyFundCode != null),
     useSidecarRow('premiereBrique', 'La Première Brique'),
-    {
-      type: 'louve' as const, name: 'Louve Invest', provider: 'Louve Invest',
-      ownsAccount: (a: Account) => a.scpi?.louveFundCode != null,
-      active: louveStatus?.connected ?? false, lastSyncedAt: louveStatus?.lastSyncedAt ?? null,
-      failed: louveStatus?.status === 'ERROR' || louveStatus?.status === 'REAUTH_REQUIRED',
-      // A refused grant only clears with a new consent, given from the Louve Invest tab.
-      reauth: louveStatus?.status === 'REAUTH_REQUIRED',
-    },
+    storedRow('louve', 'Louve Invest', louveStatus, a => a.scpi?.louveFundCode != null),
     useSidecarRow('cmes', 'Crédit Mutuel / CIC Épargne Salariale', 'Crédit Mutuel Épargne Salariale'),
     useSidecarRow('natixis', 'Natixis Interépargne'),
     // Crédit Mutuel also names Enable Banking accounts. Only match CIC by name.
@@ -530,7 +543,9 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     const { retryStatus } = provider
     // A live session can have a failed job. Only a rejected session or an
     // explicit provider instruction should lead the user through login again.
+    const policy = plan.data?.find(step => step.source === sourceId(provider.type))
     const needsReauth = !retryStatus && (!provider.active || provider.reauth === true
+      || (failureCode && policy?.signInCodes.includes(failureCode))
       || failureCode === 'SESSION_EXPIRED' || failureCode === 'INVALID_SESSION_STATE')
     let status = provider.active ? 'active' : 'SESSION_EXPIRED'
     if (provider.failed || requestCode) status = 'FAILED'
@@ -798,23 +813,21 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     !(c.providerType === 'tr' && !trStatus?.isActive)
   , [trStatus?.isActive, revolutReady])
 
+  // Rust decides which sources participate and in what order. Keep distinct
+  // consents for the same provider. A missing plan leaves individual actions available.
+  const batch = (plan.isError ? [] : plan.data ?? []).flatMap(step =>
+    connections.filter(c => sourceId(c.providerType) === step.source && isBatchSyncable(c)))
   const handleSyncAll = () => {
-    connections
-      .filter(isBatchSyncable)
-      .forEach(connection => {
-        if (!syncingIds.has(connection.id) && !connection.running) {
-          syncInPlace(connection)
-        }
-      })
+    for (const connection of batch) {
+      if (!syncingIds.has(connection.id) && !connection.running) syncInPlace(connection)
+    }
   }
 
   // With only Finary rows and expired sessions in the list there is nothing for "Sync all" to
   // do, and an enabled button that quietly does nothing reads as a broken one.
-  const hasBatchSyncable = connections.some(isBatchSyncable)
+  const hasBatchSyncable = batch.length > 0
 
-  const isSyncAll = connections.some(c => syncingIds.has(c.id) || c.running === true) && connections
-    .filter(isBatchSyncable)
-    .every(c => syncingIds.has(c.id) || c.running === true)
+  const isSyncAll = hasBatchSyncable && batch.every(c => syncingIds.has(c.id) || c.running === true)
 
   // --- TR inline auth ---
   // Error-state semantics (see docs/features/trade-republic.md): an initiate
@@ -937,7 +950,13 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
               variant="ghost"
               onClick={() => setHistoryOpen(true)}
             />
-            {connections.length > 0 && <Button
+            {connections.length > 0 && plan.isError && <Button
+              label={t('sync.all.retryPlan')}
+              variant="secondary"
+              isLoading={plan.isFetching}
+              onClick={() => void plan.refetch()}
+            />}
+            {connections.length > 0 && !plan.isError && <Button
               label={t('sync.all.syncAll')}
               variant="primary"
               icon={<Icon icon={ArrowsClockwise} />}

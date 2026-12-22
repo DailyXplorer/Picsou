@@ -1,1 +1,2 @@
-- In Sync, open History to check recent direct bank imports, session renewals and failed steps. You can clear the history without disconnecting a bank.
+- Sync all follows the same source order as background sync. Open History for recent imports, session renewals and failed steps across banks, or filter by connector.
+- Wise and Interactive Brokers stop automatic retries after a token rejection. Temporary errors still allow the next attempt.
