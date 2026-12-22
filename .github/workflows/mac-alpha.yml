@@ -89,6 +89,21 @@ jobs:
           curl -fs "http://127.0.0.1:$port/" > "$RUNNER_TEMP/index.html"
           grep -q '<div id="root"' "$RUNNER_TEMP/index.html"
           pkill -TERM -f "$app/Contents/MacOS/picsou-desktop" || true
+  shell:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - name: Prepare the native test bundle
+        run: |
+          test "$(uname -m)" = arm64
+          # Resource discovery requires a directory. The tests use synthetic fixtures.
+          mkdir -p desktop/runtime
       - name: Exercise the native shell tests
         working-directory: desktop/src-tauri
         run: cargo test --release --locked --bin picsou-desktop
