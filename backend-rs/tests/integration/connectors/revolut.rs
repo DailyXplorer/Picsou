@@ -940,6 +940,113 @@ async fn rate_limit_stops_the_sixth_sync_and_members_are_isolated() {
 }
 
 #[tokio::test]
+async fn desktop_restores_only_the_opted_in_session_and_rotates_it_after_a_restart() {
+    let bridge = MockServer::start().await;
+    let app = picsou::testing::TestApp::builder()
+        .with_admin()
+        .env(URL, bridge.uri())
+        .env("PICSOU_DESKTOP", "true")
+        .spawn()
+        .await;
+    let (client, id) = admin(&app).await;
+    let (other, _) = member(&app, "second-member").await;
+    answer(&bridge, "/webview/start", json!({"processId":"first"})).await;
+    Mock::given(method("GET"))
+        .and(path("/webview/status/first"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status":"DONE", "sessionState":"synthetic-first"
+        })))
+        .mount(&bridge)
+        .await;
+    answer(&bridge, "/sync", wallet()).await;
+    assert_eq!(
+        client
+            .post("/api/revolut/webview/start?rememberSession=true")
+            .send()
+            .await
+            .status,
+        200
+    );
+    let done = client.get("/api/revolut/webview/status/first").send().await;
+    assert_eq!(done.status, 200);
+    assert!(!done.text().contains("synthetic-first"));
+    assert_eq!(done.json()["session"]["sessionSaved"], true);
+    settle(&app).await;
+    assert_eq!(
+        client
+            .post("/api/revolut/sync/confirm")
+            .json(&json!({"selectedExternalIds":["w-1"],"remember":false}))
+            .send()
+            .await
+            .status,
+        204
+    );
+
+    // A cold bridge has no profile of its own. Only the encrypted session
+    // from the confirmed login can satisfy this request.
+    bridge.reset().await;
+    let mut rotated = wallet();
+    rotated["sessionState"] = json!("synthetic-next");
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .and(body_partial_json(json!({
+            "memberId":id.to_string(),"allowLogin":false,"passcode":"","phoneNumber":"",
+            "sessionState":"synthetic-first"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rotated))
+        .expect(1)
+        .mount(&bridge)
+        .await;
+    assert!(discover(&app, &other, json!({})).await["error"].is_string());
+    assert_eq!(
+        revolut::resync_reporting(&app.state, id).await.status,
+        SyncStatus::Synced
+    );
+    bridge.verify().await;
+    bridge.reset().await;
+    let saved = picsou::db::query_scalar::<String>(
+        "SELECT webview_session_enc FROM revolut_session WHERE member_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert!(!saved.contains("synthetic"));
+    assert!(
+        app.state
+            .crypto
+            .decrypt(&saved)
+            .unwrap()
+            .contains("synthetic-next")
+    );
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .and(body_partial_json(json!({"sessionState":"synthetic-next"})))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error":"SESSION_EXPIRED"})))
+        .expect(1)
+        .mount(&bridge)
+        .await;
+    assert_eq!(
+        discover(&app, &client, json!({})).await["errorCode"],
+        "SESSION_EXPIRED"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM revolut_session WHERE webview_session_enc IS NOT NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(&app, "SELECT count(*) FROM account").await, 1);
+    assert_eq!(
+        client.delete("/api/revolut/session").send().await.status,
+        204
+    );
+    assert_eq!(count(&app, "SELECT count(*) FROM revolut_session").await, 0);
+}
+
+#[tokio::test]
 async fn webview_endpoints_are_desktop_only_and_drive_full_sync_on_desktop() {
     // Web/Docker mode (PICSOU_DESKTOP unset): status omits webviewLoginSupported and routes 404.
     let sidecar = MockServer::start().await;
@@ -1047,6 +1154,7 @@ async fn webview_endpoints_are_desktop_only_and_drive_full_sync_on_desktop() {
     assert_eq!(done_json["status"], "SYNCING");
     assert_eq!(done_json["session"]["connected"], true);
     assert_eq!(done_json["session"]["webviewLoginSupported"], true);
+    assert_eq!(done_json["session"]["sessionSaved"], false);
 
     settle(&desktop_app).await;
     let progress = client.get("/api/revolut/sync/progress").send().await.json();

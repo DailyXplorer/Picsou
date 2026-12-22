@@ -88,6 +88,23 @@ describe('RevolutTab', () => {
     expect(apiPost).toHaveBeenCalledTimes(2)
   })
 
+  it('shows when the desktop session was actually saved', async () => {
+    apiGet.mockResolvedValue({ data: { ...DISCONNECTED, connected: true, sessionSaved: true, webviewLoginSupported: true } })
+    renderTab()
+    expect(await screen.findByText('sync.revolut.webview.sessionSaved')).toBeInTheDocument()
+  })
+
+  it.each(['connect', 'reconnect', 'wizard'])('only remembers a desktop session with explicit consent in %s', async mode => {
+    apiGet.mockResolvedValue({ data: { ...DISCONNECTED, connected: mode === 'reconnect', webviewLoginSupported: true } })
+    apiPost.mockResolvedValue({ data: { processId: 'native', status: 'WAITING_LOGIN' } })
+    renderTab(mode === 'wizard' ? <RevolutWizard onBack={vi.fn()} onDone={vi.fn()} /> : <RevolutTab />)
+    const checkbox = await screen.findByRole('checkbox', { name: 'sync.revolut.webview.rememberSession' })
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    fireEvent.click(screen.getByText(mode === 'reconnect' ? 'sync.revolut.webview.reconnect' : 'sync.revolut.webview.connect'))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/webview/start?rememberSession=true'))
+  })
+
   it('uses the 1-click native WebView flow on Desktop and cancels cleanly', async () => {
     apiGet.mockResolvedValue({ data: { ...DISCONNECTED, webviewLoginSupported: true } })
     apiPost.mockImplementation((url: string) => {
