@@ -109,6 +109,13 @@ export function formatSidecarError(t: Translate, prefix: string, error: unknown,
   return sidecarErrorMessage(t, prefix, operation, code) ?? t(`${prefix}.errors.serverError`)
 }
 
+// The bank may still accept this session. Keep the read available and
+// let only the member choose whether to open a new native sign-in.
+export function offerBnpSignIn(status?: SidecarSessionStatus) {
+  return status?.webviewLoginSupported === true && status.isActive
+    && status.syncStatus === 'FAILED' && status.lastSyncError === 'UPSTREAM_UNAVAILABLE'
+}
+
 // A sync failure alone does not mean the session needs replacing.
 export function failureKey(code: string, reconnect: boolean) {
   switch (code) {

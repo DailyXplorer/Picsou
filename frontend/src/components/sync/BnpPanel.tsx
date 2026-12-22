@@ -22,7 +22,7 @@ import {
   useProviderSync,
 } from "@/features/sync/hooks"
 import { extractTypedErrorCode } from "@/lib/connector-report"
-import { useSidecarErrors, formatCountdown, isLostRequest } from "@/features/sync/sidecar-errors"
+import { offerBnpSignIn, useSidecarErrors, formatCountdown, isLostRequest } from "@/features/sync/sidecar-errors"
 import type { BnpBrand } from "@/types/api"
 
 /**
@@ -498,7 +498,9 @@ export function BnpPanel({ onConnected }: BnpPanelProps = {}) {
     authState === "SENDING_CODE" ||
     webviewInProgress
   const keypadUp = authState === "KEYPAD" && pad !== null
-  const showForm = !connected && !waiting && !keypadUp
+  const signInBusy = authState === "WEBVIEW_STARTING" || webviewInProgress
+  const offerSignIn = offerBnpSignIn(status.data) && !status.isError && !requestingSync && !logout.isPending
+  const showForm = (!connected || offerSignIn) && !waiting && !keypadUp
   const pending =
     authState === "SUBMITTING" ||
     authState === "KEYPAD" ||
@@ -526,7 +528,12 @@ export function BnpPanel({ onConnected }: BnpPanelProps = {}) {
 
   return (
     <div className="flex flex-col gap-6">
-      <ConnectorStatus connected={connected} activeLabel={t("sync.bnp.sessionActive")} scope={t("sync.bnp.scope")}>
+      <ConnectorStatus
+        connected={connected}
+        activeLabel={t("sync.bnp.sessionActive")}
+        attention={offerSignIn ? { label: t("sync.connectionStatus.FAILED"), severity: "error" } : undefined}
+        scope={t("sync.bnp.scope")}
+      >
         {isSyncing && (
           <ConnectorNote>{syncStatus === "QUEUED" ? t("sync.bnp.queued") : t("sync.bnp.syncing")}</ConnectorNote>
         )}
@@ -535,16 +542,16 @@ export function BnpPanel({ onConnected }: BnpPanelProps = {}) {
         )}
       </ConnectorStatus>
 
-      {visibleError && (
+      {visibleError && !signInBusy && (
         <ConnectorErrorCard
-          message={visibleError}
+          message={offerSignIn && !error ? t("sync.bnp.webview.retryOrReconnect") : visibleError}
           code={visibleErrorCode}
           connectorId={canReportError ? "bnp" : undefined}
           onRetry={statusError && !error ? () => void status.refetch() : undefined}
         />
       )}
 
-      {connected && (
+      {connected && !signInBusy && (
         <>
           <ConnectorSessionActions
             translationPrefix="sync.bnp"
@@ -585,7 +592,7 @@ export function BnpPanel({ onConnected }: BnpPanelProps = {}) {
               type="button"
               label={pending
                 ? t("sync.bnp.connecting")
-                : sessionExpired
+                : sessionExpired || offerSignIn
                   ? t("sync.bnp.webview.reconnect", { brand: selectedBrandLabel })
                   : t("sync.bnp.webview.connect", { brand: selectedBrandLabel })}
               icon={<Icon icon={Bank} />}
@@ -597,7 +604,7 @@ export function BnpPanel({ onConnected }: BnpPanelProps = {}) {
         </ConnectorSection>
       )}
 
-      {!connected && webviewInProgress && (
+      {webviewInProgress && (
         <ConnectorWaiting
           title={authState === "WEBVIEW_FETCHING"
             ? t("sync.bnp.webview.fetching")

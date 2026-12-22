@@ -748,7 +748,14 @@ impl BnpWebviewManager {
         let info = self
             .http_fetch_json(&host, &jar, "GET", INFOS_CLIENT, None)
             .await?;
-        bnp_parsers::check_session(&info).map_err(envelope_error)?;
+        bnp_parsers::check_session(&info)
+            .map_err(envelope_error)
+            .inspect_err(|err| {
+                tracing::warn!(
+                    code = err.detail,
+                    "BNP refresh stopped at the session check"
+                );
+            })?;
 
         let confirmed = checkpoint(&decoded.cookies, &jar).and_then(|cookies| {
             encode_session(decoded.brand, cookies, decoded.landing.as_deref()).ok()
@@ -761,7 +768,10 @@ impl BnpWebviewManager {
         .await
         {
             Ok(snapshot) => snapshot,
-            Err(error) => return Read::failed(error, confirmed),
+            Err(error) => {
+                tracing::warn!(code = error.detail, "BNP refresh stopped during collection");
+                return Read::failed(error, confirmed);
+            }
         };
 
         let updated_cookies = jar
@@ -786,6 +796,12 @@ impl BnpWebviewManager {
             let guard = jar.lock().unwrap_or_else(|e| e.into_inner());
             build_cookie_header(&guard, host)
         };
+        // The stored jar may still contain unrelated or expired cookies after
+        // a long pause. Never send an anonymous account request in that case.
+        if cookie_header.is_empty() {
+            tracing::info!("BNP refresh stopped: no usable cookies for this host");
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED"));
+        }
         let url = format!("https://{host}{path}");
         let req_method = match method {
             "POST" => reqwest::Method::POST,
@@ -796,17 +812,26 @@ impl BnpWebviewManager {
             .request(req_method, &url)
             .header("Accept", "application/json")
             .header("Origin", format!("https://{host}"))
-            .header("Referer", format!("https://{host}/"));
-        if !cookie_header.is_empty() {
-            req = req.header("Cookie", cookie_header);
-        }
+            .header("Referer", format!("https://{host}/"))
+            .header("Cookie", cookie_header);
         if let Some(payload) = body {
             req = req.json(&payload);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "UPSTREAM_UNAVAILABLE"))?;
+        // Log a fixed stage and category only. A transport error can include
+        // the URL, and bank responses can include member data.
+        let stage = if path == INFOS_CLIENT {
+            "session"
+        } else {
+            "collection"
+        };
+        let resp = req.send().await.map_err(|err| {
+            tracing::warn!(
+                stage,
+                timeout = err.is_timeout(),
+                "BNP refresh request failed"
+            );
+            ApiError::new(StatusCode::BAD_GATEWAY, "UPSTREAM_UNAVAILABLE")
+        })?;
 
         // Merge any rotated Set-Cookie headers back into our in-memory jar.
         let set_cookies: Vec<String> = resp
@@ -828,6 +853,7 @@ impl BnpWebviewManager {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED"));
         }
         if status != StatusCode::OK {
+            tracing::warn!(stage, status = status.as_u16(), "BNP refresh HTTP error");
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "UPSTREAM_UNAVAILABLE",
@@ -837,6 +863,7 @@ impl BnpWebviewManager {
             .await
             .map_err(|err| match err {
                 ReadBodyError::Transport => {
+                    tracing::warn!(stage, "BNP refresh response interrupted");
                     ApiError::new(StatusCode::BAD_GATEWAY, "UPSTREAM_UNAVAILABLE")
                 }
                 ReadBodyError::TooLarge => {
@@ -1242,12 +1269,21 @@ pub fn cookie_sent_to(cookie: &StoredCookie, host: &str) -> bool {
 }
 
 pub(crate) fn build_cookie_header(cookies: &[StoredCookie], host: &str) -> String {
+    build_cookie_header_at(cookies, host, Utc::now().timestamp())
+}
+
+fn build_cookie_header_at(cookies: &[StoredCookie], host: &str, now: i64) -> String {
     let host_lower = host.to_ascii_lowercase();
     // Deduplicate by cookie name: when multiple scopes match `host`, keep the most specific
     // (longest normalized domain, then longest path, then latest entry in the jar).
     let mut chosen: Vec<&StoredCookie> = Vec::new();
     let mut index_by_name: HashMap<&str, (usize, usize, usize)> = HashMap::new();
-    for c in cookies.iter().filter(|c| cookie_sent_to(c, &host_lower)) {
+    // A cookie can expire between syncs. Filter before ranking so a stale host
+    // cookie never hides a live domain cookie with the same name.
+    for c in cookies
+        .iter()
+        .filter(|c| c.expires.is_none_or(|end| end > now) && cookie_sent_to(c, &host_lower))
+    {
         let dom_len = c
             .domain
             .as_deref()
@@ -1758,6 +1794,19 @@ mod tests {
         assert_eq!(jar.len(), MAX_COOKIES);
     }
 
+    #[tokio::test]
+    async fn a_refresh_without_applicable_cookies_stops_before_transport() {
+        let jar = Arc::new(Mutex::new(Vec::new()));
+        // This synthetic host cannot form a URL. Attempting transport would
+        // report an outage instead of sending the member back to sign-in.
+        let error = BnpWebviewManager::new()
+            .http_fetch_json("invalid host", &jar, "GET", INFOS_CLIENT, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(error.detail, "SESSION_EXPIRED");
+    }
+
     #[test]
     fn expired_cookie_cannot_shadow_a_live_parent_cookie() {
         let host = "www.hellobank.fr";
@@ -1777,8 +1826,21 @@ mod tests {
             expires: Some(1),
             ..live.clone()
         };
-        assert_eq!(build_cookie_header(&[live, stale.clone()], host), "test=active");
+        assert_eq!(
+            build_cookie_header(&[live, stale.clone()], host),
+            "test=active"
+        );
         assert!(build_cookie_header(&[stale], host).is_empty());
+    }
+
+    #[test]
+    fn renewed_cookie_expires_at_its_deadline_on_every_request() {
+        for host in ["mabanque.bnpparibas", "www.hellobank.fr", "example.com"] {
+            let mut jar = Vec::new();
+            merge_set_cookies_at(&mut jar, &["test=renewed; Max-Age=30".into()], host, 100);
+            assert_eq!(build_cookie_header_at(&jar, host, 129), "test=renewed");
+            assert!(build_cookie_header_at(&jar, host, 130).is_empty());
+        }
     }
 
     #[test]

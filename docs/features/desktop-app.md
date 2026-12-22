@@ -186,6 +186,9 @@ no external database process, and no bundled PostgreSQL server.
   bridge), including when the disconnect lands while the window is still opening; a status poll
   that arrives after the disconnect answers `AUTH_ATTEMPT_EXPIRED` and starts no sync. A WebView
   `processId` is refused by `POST /api/bnp/auth/complete` and stays usable by its own window.
+- BNP Paribas, Hello bank!, Amex and Revolut exclude expired cookies before
+  choosing between cookies with the same name on each Desktop request.
+  A stale cookie for one host cannot hide a valid cookie for the parent domain.
 - On a later read, BNP Paribas and Hello bank! can return a cookie renewal after
   the session check, and Amex after the balance is parsed. The bridge keeps
   the original cookie scope. A subsequent collection failure can return
