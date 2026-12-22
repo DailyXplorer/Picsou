@@ -413,7 +413,12 @@ async fn retry_on_an_authorized_empty_session_marks_no_accounts_and_stops_furthe
             .await
             .unwrap();
     assert_eq!(error_code.as_deref(), Some("ENABLE_BANKING_NO_ACCOUNTS"));
-    let events = b.admin.get("/api/sync/history").send().await.json();
+    // The simulated cooldown outlives the dashboard token. The bank's
+    // consent stays untouched when the member signs back into Picsou.
+    let admin = b.app.login_admin().await;
+    let history = admin.get("/api/sync/history").send().await;
+    assert_eq!(history.status, StatusCode::OK);
+    let events = history.json();
     assert_eq!(events[0]["stage"], "collection");
     assert_eq!(events[0]["code"], "ENABLE_BANKING_NO_ACCOUNTS");
     assert_eq!(events[0]["needsReauth"], true);
