@@ -1336,7 +1336,22 @@ answer `400` for a recurring plan: they count towards a deadline it does not hav
 
 ---
 
-### 8. Bank Sync (Enable Banking) — `/api/sync`
+### 8. Bank sync
+
+#### `GET /api/sync/history`
+
+Returns the signed-in member's recent direct connector events, newest first.
+Each entry has a connector slug (`source`), timestamp (`at`), optional sign-in
+time (`startedAt`), `kind` (`signedIn`, `renewed`, `synced` or `failed`),
+nullable `stage` and `code`, and a `needsReauth` flag for that event.
+An empty history returns an empty list. No bank request runs.
+
+#### `DELETE /api/sync/history`
+
+Clears this member's diagnostic events for all direct connectors and returns
+204. This leaves connection state and imported data intact.
+
+#### Enable Banking
 
 #### `GET /api/sync/institutions`
 

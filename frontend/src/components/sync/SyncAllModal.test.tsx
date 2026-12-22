@@ -1711,3 +1711,53 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
     }
   })
 })
+
+describe('Direct bank sync history', () => {
+  beforeEach(() => {
+    apiGet.mockReset()
+    apiDelete.mockReset()
+    resetFixtures()
+  })
+
+  it('loads observations on demand, separates failures from renewals and clears only after confirmation', async () => {
+    const row = { source: 'bnp', at: '2026-04-04T11:00:00Z', startedAt: '2026-04-04T09:00:00Z', needsReauth: false, code: null, stage: null }
+    mockStatusEndpoints([], new Map([['/sync/history', [
+      { ...row, kind: 'failed', code: 'UPSTREAM_UNAVAILABLE', stage: 'collection' },
+      { ...row, kind: 'renewed' },
+      { ...row, kind: 'synced', at: '2026-04-04T10:00:00Z' },
+      { ...row, source: 'bricks', kind: 'synced', startedAt: null },
+      { ...row, kind: 'failed', source: 'revolut', needsReauth: true, stage: 'session', code: 'SESSION_EXPIRED' },
+    ]]]))
+    apiDelete.mockResolvedValue({ data: null })
+    renderModal()
+    expect(apiGet.mock.calls.some(([path]) => path === '/sync/history')).toBe(false)
+    fireEvent.click(await screen.findByRole('button', { name: 'sync.history.open' }))
+    expect(await screen.findByText('sync.history.collection')).toBeInTheDocument()
+    expect(screen.getByText('UPSTREAM_UNAVAILABLE')).toBeInTheDocument()
+    expect(screen.getByText('sync.history.renewed')).toBeInTheDocument()
+    expect(screen.getByText('sync.history.lastSuccess')).toBeInTheDocument()
+    expect(screen.getAllByText('sync.history.elapsed').length).toBeGreaterThan(0)
+    fireEvent.click(screen.getByRole('button', { name: 'Bricks' }))
+    expect(screen.getByText('sync.history.synced')).toBeInTheDocument()
+    expect(screen.queryByText('sync.history.elapsed')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Revolut' }))
+    expect(screen.getByText('sync.history.reauth')).toBeInTheDocument()
+    expect(screen.queryByText('UPSTREAM_UNAVAILABLE')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'sync.history.clear' }))
+    expect(apiDelete).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'sync.history.confirm' }))
+    expect(await screen.findByText('sync.history.empty')).toBeInTheDocument()
+    expect(apiDelete.mock.calls[0][0]).toBe('/sync/history')
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }))
+    expect(await screen.findByText('sync.all.title')).toBeInTheDocument()
+  })
+
+  it('never renders raw bank text and leaves a retry available after an unavailable history', async () => {
+    mockStatusEndpoints([], new Map([['/sync/history', [{ source: 'private-value' }]]]))
+    renderModal()
+    fireEvent.click(await screen.findByRole('button', { name: 'sync.history.open' }))
+    expect(await screen.findByText('sync.history.unavailable')).toBeInTheDocument()
+    expect(screen.queryByText('private-value')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'common.retry' })).toBeInTheDocument()
+  })
+})

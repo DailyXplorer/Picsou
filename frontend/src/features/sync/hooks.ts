@@ -45,6 +45,28 @@ import type {
 // Bank Sync (Enable Banking)
 // ---------------------------------------------------------------------------
 
+// The diagnostic view mounts only on demand. A completed sync can
+// change the list even when the previous visit was a few seconds ago.
+export function useSyncHistory() {
+  const client = useQueryClient()
+  const queryKey = syncKeys.history()
+  const history = useQuery({
+    queryKey,
+    queryFn: bankSyncApi.history,
+    retry: false,
+    gcTime: 0,
+    refetchOnMount: 'always',
+  })
+  const clear = useMutation({
+    mutationFn: bankSyncApi.clearHistory,
+    onSuccess: async () => {
+      await client.cancelQueries({ queryKey })
+      client.setQueryData(queryKey, [])
+    },
+  })
+  return { history, clear }
+}
+
 export function useBankSyncStatus() {
   return useQuery({
     queryKey: syncKeys.banks(),

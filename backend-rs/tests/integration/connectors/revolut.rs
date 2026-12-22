@@ -1019,9 +1019,28 @@ async fn desktop_restores_only_the_opted_in_session_and_rotates_it_after_a_resta
             .unwrap()
             .contains("synthetic-next")
     );
+    // A verified rotation can precede a failed collection. Retain the
+    // replacement without incrementing the successful import count.
     Mock::given(method("POST"))
         .and(path("/sync"))
         .and(body_partial_json(json!({"sessionState":"synthetic-next"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sessionState":"synthetic-after-failure", "collectionError":"UPSTREAM_UNAVAILABLE"
+        })))
+        .expect(1)
+        .mount(&bridge)
+        .await;
+    assert_eq!(
+        revolut::resync_reporting(&app.state, id).await.status,
+        SyncStatus::Failed
+    );
+    bridge.verify().await;
+    bridge.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .and(body_partial_json(
+            json!({"sessionState":"synthetic-after-failure"}),
+        ))
         .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error":"SESSION_EXPIRED"})))
         .expect(1)
         .mount(&bridge)
@@ -1038,11 +1057,133 @@ async fn desktop_restores_only_the_opted_in_session_and_rotates_it_after_a_resta
         .await,
         0
     );
+    let history = client.get("/api/sync/history").send().await;
+    assert_eq!(history.status, 200);
+    assert!(!history.text().contains("synthetic"));
+    let events = history.json();
+    assert_eq!(events[0]["source"], "revolut");
+    assert_eq!(events[0]["code"], "SESSION_EXPIRED");
+    assert_eq!(events[0]["needsReauth"], true);
+    assert_eq!(events[1]["stage"], "collection");
+    assert_eq!(events[1]["code"], "UPSTREAM_UNAVAILABLE");
+    assert_eq!(events[1]["needsReauth"], false);
+    assert_eq!(events[2]["kind"], "renewed");
+    assert_eq!(events[3]["kind"], "synced");
+    assert_eq!(events[4]["kind"], "renewed");
+    assert_eq!(events[5]["kind"], "synced");
+    assert_eq!(events[6]["kind"], "signedIn");
+    assert_eq!(events[0]["startedAt"], events[6]["at"]);
+    assert!(events[0]["startedAt"].is_string());
     assert_eq!(count(&app, "SELECT count(*) FROM account").await, 1);
     assert_eq!(
         client.delete("/api/revolut/session").send().await.status,
         204
     );
+    assert_eq!(count(&app, "SELECT count(*) FROM revolut_session").await, 0);
+}
+
+#[tokio::test]
+async fn desktop_reconnecting_without_consent_revokes_the_previous_grant() {
+    let bridge = MockServer::start().await;
+    let app = picsou::testing::TestApp::builder()
+        .with_admin()
+        .env(URL, bridge.uri())
+        .env("PICSOU_DESKTOP", "true")
+        .spawn()
+        .await;
+    let (client, _) = admin(&app).await;
+    for (attempt, consent) in [("first", true), ("second", false), ("last", true)] {
+        bridge.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/webview/start"))
+            .and(body_partial_json(json!({"rememberSession":consent})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"processId":attempt})))
+            .expect(1)
+            .mount(&bridge)
+            .await;
+        let status_path = format!("/webview/status/{attempt}");
+        // Even a bridge that always returns a session cannot override an opt-out.
+        Mock::given(method("GET"))
+            .and(path(&status_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status":"DONE", "sessionState":"synthetic-profile"
+            })))
+            .mount(&bridge)
+            .await;
+        answer(&bridge, "/sync", wallet()).await;
+        let start = if consent {
+            "/api/revolut/webview/start?rememberSession=true"
+        } else {
+            "/api/revolut/webview/start"
+        };
+        assert_eq!(client.post(start).send().await.status, 200);
+        let status = client
+            .get(&format!("/api/revolut{status_path}"))
+            .send()
+            .await;
+        assert_eq!(status.json()["session"]["sessionSaved"], consent);
+        settle(&app).await;
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM revolut_session WHERE webview_session_enc IS NOT NULL"
+            )
+            .await,
+            i64::from(consent)
+        );
+        if !consent {
+            bridge.reset().await;
+            Mock::given(method("POST"))
+                .and(path("/sync"))
+                .respond_with(
+                    ResponseTemplate::new(401)
+                        .set_body_json(json!({"error":"LOCAL_SESSION_MISSING"})),
+                )
+                .mount(&bridge)
+                .await;
+            assert_eq!(
+                discover(&app, &client, json!({})).await["errorCode"],
+                "LOCAL_SESSION_MISSING"
+            );
+            let calls = bridge.received_requests().await.unwrap();
+            assert!(
+                calls[0]
+                    .body_json::<Value>()
+                    .unwrap()
+                    .get("sessionState")
+                    .is_none()
+            );
+        }
+    }
+
+    // A verified rotation that arrives after Forget cannot restore the row.
+    bridge.reset().await;
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .and(body_partial_json(
+            json!({"sessionState":"synthetic-profile"}),
+        ))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "sessionState":"late-rotation", "collectionError":"UPSTREAM_UNAVAILABLE"
+                }))
+                .set_delay(std::time::Duration::from_millis(300))
+        })
+        .expect(1)
+        .mount(&bridge)
+        .await;
+    let (result, deleted) = tokio::join!(discover(&app, &client, json!({})), async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        client.delete("/api/revolut/session").send().await
+    });
+    assert_eq!(deleted.status, 204);
+    assert_eq!(result["errorCode"], "AUTH_ATTEMPT_EXPIRED");
     assert_eq!(count(&app, "SELECT count(*) FROM revolut_session").await, 0);
 }
 
@@ -1478,6 +1619,7 @@ async fn desktop_status_is_disconnected_after_forget_even_with_imported_wallets(
         json!({
             "connected": false,
             "remembered": false,
+            "sessionSaved": false,
             "webviewLoginSupported": true
         })
     );

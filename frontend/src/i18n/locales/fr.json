@@ -1784,6 +1784,30 @@
     "loanTermsFailed": "Le prêt est créé, mais ses conditions n'ont pas été enregistrées : saisissez-les depuis sa page."
   },
   "sync": {
+    "history": {
+      "open": "Historique",
+      "title": "Historique des synchronisations",
+      "lastSuccess": "Dernière réussite le {{date}}",
+      "limit": "Les 30 derniers événements de chaque connecteur direct sont conservés dans Picsou. Les durées indiquent le temps écoulé au moment du contrôle.",
+      "empty": "Aucun événement pour le moment. Les prochaines synchronisations des connecteurs directs apparaîtront ici.",
+      "unavailable": "Impossible de charger l’historique.",
+      "signedIn": "Connexion établie",
+      "renewed": "Session renouvelée",
+      "synced": "Synchronisation réussie",
+      "failed": "Échec de la synchronisation",
+      "queue": "Mise en file d’attente",
+      "session": "Vérification de la session",
+      "read": "Lecture bancaire",
+      "collection": "Collecte des données",
+      "import": "Import dans Picsou",
+      "reauth": "Reconnexion requise",
+      "elapsed": "{{duration}} après la connexion",
+      "refresh": "Actualiser l’historique",
+      "clear": "Effacer l’historique",
+      "question": "Effacer les événements de toutes les banques de cet espace ? Vos connexions, vos comptes et vos opérations seront conservés.",
+      "confirm": "Tout effacer",
+      "clearError": "Impossible d’effacer l’historique."
+    },
     "failure": {
       "statusUnavailable": "Impossible de vérifier la connexion. Réessayez pour actualiser son état.",
       "code": "Code technique",

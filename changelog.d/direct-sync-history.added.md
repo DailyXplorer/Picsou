@@ -1,0 +1,1 @@
+- In Sync, open History to check recent direct bank imports, session renewals and failed steps. You can clear the history without disconnecting a bank.

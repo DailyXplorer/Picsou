@@ -333,6 +333,10 @@ async fn a_first_import_without_an_fx_rate_answers_the_error_and_keeps_the_sessi
         .await
         .unwrap();
     assert_eq!(accounts, 0, "nothing is written without the rate");
+    let events = client.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["stage"], "import");
+    assert_eq!(events[0]["needsReauth"], false);
+    assert_eq!(events[1]["kind"], "signedIn");
 }
 
 #[tokio::test]
@@ -536,6 +540,17 @@ async fn daily_sync_reuses_only_the_portfolio_session_and_stops_after_expiry() {
     let expired = app.login_admin().await.get(status_path).send().await.json();
     assert_eq!(expired["status"], "REAUTH_REQUIRED");
     assert_eq!(expired["lastSyncedAt"], success["lastSyncedAt"]);
+    let events = app
+        .login_admin()
+        .await
+        .get("/api/sync/history")
+        .send()
+        .await
+        .json();
+    assert_eq!(events[0]["source"], "degiro");
+    assert_eq!(events[0]["needsReauth"], true);
+    assert_eq!(events[1]["kind"], "synced");
+    assert_eq!(events[2]["kind"], "failed");
     assert_eq!(sidecar.received_requests().await.unwrap().len(), 1);
     let balances: Vec<(i64, Decimal)> =
         picsou::db::query_as("SELECT member_id, current_balance FROM account")

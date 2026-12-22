@@ -1399,6 +1399,30 @@
     "loanTermsFailed": "Der Kredit wurde angelegt, seine Konditionen aber nicht gespeichert: Geben Sie sie auf seiner Seite ein."
   },
   "sync": {
+    "history": {
+      "open": "Verlauf",
+      "title": "Synchronisierungsverlauf",
+      "lastSuccess": "Letzte erfolgreiche Synchronisierung am {{date}}",
+      "limit": "Picsou speichert die letzten 30 Ereignisse pro direkter Bankanbindung. Die Zeitangaben zeigen den Abstand zwischen Anmeldung und Prüfung.",
+      "empty": "Noch keine Ereignisse. Künftige Synchronisierungen direkter Bankanbindungen erscheinen hier.",
+      "unavailable": "Der Verlauf konnte nicht geladen werden.",
+      "signedIn": "Angemeldet",
+      "renewed": "Sitzung erneuert",
+      "synced": "Synchronisierung erfolgreich",
+      "failed": "Synchronisierung fehlgeschlagen",
+      "queue": "Warteschlange",
+      "session": "Sitzungsprüfung",
+      "read": "Bankanfrage",
+      "collection": "Datenabruf",
+      "import": "Import in Picsou",
+      "reauth": "Erneute Anmeldung erforderlich",
+      "elapsed": "{{duration}} nach der Anmeldung",
+      "refresh": "Verlauf aktualisieren",
+      "clear": "Verlauf löschen",
+      "question": "Ereignisse aller Banken in diesem Bereich löschen? Verbindungen, Konten und Buchungen bleiben erhalten.",
+      "confirm": "Alles löschen",
+      "clearError": "Der Verlauf konnte nicht gelöscht werden."
+    },
     "failure": {
       "statusUnavailable": "Die Verbindung konnte nicht geprüft werden. Versuche es erneut, um den Status zu aktualisieren.",
       "code": "Technischer Code",

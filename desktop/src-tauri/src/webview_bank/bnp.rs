@@ -116,11 +116,26 @@ pub fn brand_by_name(name: &str) -> Option<Brand> {
 pub struct ApiError {
     pub status: StatusCode,
     pub detail: &'static str,
+    pub(super) sync_stage: Option<&'static str>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, detail: &'static str) -> Self {
-        Self { status, detail }
+        Self {
+            status,
+            detail,
+            sync_stage: None,
+        }
+    }
+
+    fn session_failure(mut self) -> Self {
+        self.sync_stage = Some("session");
+        self
+    }
+
+    fn collection_failure(mut self) -> Self {
+        self.sync_stage = Some("collection");
+        self
     }
 }
 
@@ -728,7 +743,7 @@ impl BnpWebviewManager {
         session_state: &str,
     ) -> Result<super::renewal::Read<AccountsResponse>, ApiError> {
         use super::renewal::{Read, checkpoint};
-        let decoded = decode_session_state(session_state)?;
+        let decoded = decode_session_state(session_state).map_err(ApiError::session_failure)?;
         if let Some((accounts, unsupported)) = self.take_cached_snapshot(session_state) {
             return Ok(Read::Complete(AccountsResponse {
                 brand: decoded.brand.name.to_owned(),
@@ -738,7 +753,9 @@ impl BnpWebviewManager {
             }));
         }
         if decoded.cookies.is_empty() {
-            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED"));
+            return Err(
+                ApiError::new(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED").session_failure()
+            );
         }
 
         let host = decoded
@@ -750,9 +767,11 @@ impl BnpWebviewManager {
         // Probe session first via InfosClient, matching services/bnp-auth/bank.py.
         let info = self
             .http_fetch_json(&host, &jar, "GET", INFOS_CLIENT, None)
-            .await?;
+            .await
+            .map_err(ApiError::session_failure)?;
         bnp_parsers::check_session(&info)
             .map_err(envelope_error)
+            .map_err(ApiError::session_failure)
             .inspect_err(|err| {
                 tracing::warn!(
                     code = err.detail,
@@ -783,7 +802,7 @@ impl BnpWebviewManager {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 tracing::warn!(code = error.detail, "BNP refresh stopped during collection");
-                return Read::failed(error, confirmed);
+                return Read::failed(error.collection_failure(), confirmed);
             }
         };
 
@@ -795,6 +814,7 @@ impl BnpWebviewManager {
             .cloned()
             .collect();
         finish_refresh(decoded.brand, &host, snapshot, updated_cookies, confirmed)
+            .map_err(ApiError::collection_failure)
     }
 
     async fn http_fetch_json(
@@ -1889,6 +1909,23 @@ mod tests {
             .collect();
         merge_set_cookies(&mut jar, &many, "mabanque.bnpparibas", "/");
         assert_eq!(jar.len(), MAX_COOKIES);
+    }
+
+    #[tokio::test]
+    async fn the_bridge_reports_a_session_check_without_returning_the_grant() {
+        let marker = encode_session(BNP_BRAND, vec![], None).unwrap();
+        let err = BnpWebviewManager::new()
+            .accounts(&marker)
+            .await
+            .unwrap_err();
+        let response = super::super::error_response(err);
+        let body = axum::body::to_bytes(response.into_body(), 256)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            serde_json::json!({"detail":"SESSION_EXPIRED","syncStage":"session"})
+        );
     }
 
     #[tokio::test]

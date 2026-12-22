@@ -118,6 +118,8 @@ Every stop logs a fixed stage name next to the stable code, for example
 
 ### Session checks (`SESSION_EXPIRED`)
 
+The desktop bridge adds a fixed `syncStage` of `session` or `collection` to failed reads. The [history](bank-sync.md#direct-sync-history) treats other values as an unspecified read. This hint never changes retry or login policy.
+
 The first snapshot is read **in the browser that logged in**, at the end of `/complete`, and kept in memory
 (keyed by a hash of the session state, 120 s, one `/accounts` call) for the `/accounts` call that follows.
 A later `/accounts` opens a new browser, restores the cookies and goes to the host the login ended on (recorded

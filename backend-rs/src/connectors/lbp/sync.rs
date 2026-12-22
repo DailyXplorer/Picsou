@@ -29,6 +29,7 @@ use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SourceSyncResult};
 use crate::ledger::sync_values::{clean, java_is_blank, limit};
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::ledger::{members, transactions};
+use crate::sync::history::{self, Event, Stage};
 
 const BANK: SidecarBank = SidecarBank::Lbp;
 pub const PROVIDER: &str = "La Banque Postale";
@@ -319,7 +320,11 @@ async fn auth_post<T: DeserializeOwned>(
         .ok_or_else(|| client.coded(SidecarErrorCode::UpstreamUnavailable, message))
 }
 
-async fn fetch_accounts(state: &AppState, job: &SyncJob) -> JobResult<AccountsSnapshot> {
+async fn fetch_accounts(
+    state: &AppState,
+    job: &SyncJob,
+    stage: &mut Stage,
+) -> JobResult<AccountsSnapshot> {
     let message = "Could not fetch La Banque Postale accounts";
     let payload: Value = SidecarClient::new(state, BANK, SidecarErrorCode::SessionExpired)
         .post(
@@ -342,6 +347,7 @@ async fn fetch_accounts(state: &AppState, job: &SyncJob) -> JobResult<AccountsSn
             account_renewal(BANK, &job.plain_state, &payload).ok_or_else(invalid)?;
         save_renewal(state, job, plain).await?;
         if let Some(code) = failure {
+            *stage = Stage::Collection;
             return Err(error(code, message).into());
         }
     }
@@ -372,6 +378,9 @@ async fn save_renewal(state: &AppState, job: &SyncJob, plain: &str) -> JobResult
     current.last_validated_at = Some(now);
     session::save(&mut tx, &current, now).await?;
     tx.commit().await?;
+    if plain != job.plain_state {
+        history::record(state, job.member_id, BANK.source(), None, Event::Renewed).await;
+    }
     Ok(())
 }
 
@@ -585,6 +594,7 @@ async fn store_session(
         .await?;
         tx.commit().await?;
     }
+    history::record(state, member_id, BANK.source(), None, Event::SignedIn).await;
     get_status(state, member_id).await
 }
 
@@ -635,6 +645,14 @@ async fn queue_existing(state: &AppState, member_id: i64) -> AppResult<Option<Lb
         current.mark_failed(SidecarErrorCode::InvalidSessionState, now)?;
         session::save(&mut tx, &current, now).await?;
         tx.commit().await?;
+        history::record(
+            state,
+            member_id,
+            BANK.source(),
+            None,
+            Event::Failed(Stage::Session, Some("INVALID_SESSION_STATE")),
+        )
+        .await;
         tracing::warn!(
             "Stored La Banque Postale session is unreadable (member={member_id}; type=CryptoError)"
         );
@@ -670,7 +688,7 @@ async fn submit(state: &AppState, job: SyncJob) -> AppResult<()> {
             execute(&task_state, task_job).await
         });
     if submitted.is_err() {
-        mark_failed(state, &job, SidecarErrorCode::InternalError).await;
+        mark_failed(state, &job, Stage::Queue, SidecarErrorCode::InternalError).await;
         return Err(error(
             SidecarErrorCode::InternalError,
             "Could not schedule the La Banque Postale synchronization",
@@ -699,12 +717,14 @@ async fn execute(state: &AppState, job: SyncJob) {
                 "La Banque Postale sync could not start (member={member_id}; type={})",
                 kind(&e)
             );
-            mark_failed(state, &job, SidecarErrorCode::InternalError).await;
+            mark_failed(state, &job, Stage::Queue, SidecarErrorCode::InternalError).await;
             return;
         }
     }
+    let mut stage = Stage::Read;
     let outcome = JobError::caught(async {
-        let fetched = fetch_accounts(state, &job).await?;
+        let fetched = fetch_accounts(state, &job, &mut stage).await?;
+        stage = Stage::Import;
         let prepared = prepare(fetched)?;
         commit(state, &job, &prepared).await
     })
@@ -726,11 +746,11 @@ async fn execute(state: &AppState, job: SyncJob) {
                 .code()
                 .and_then(|c| c.parse().ok())
                 .unwrap_or(SidecarErrorCode::UpstreamUnavailable);
-            mark_failed(state, &job, code).await;
+            mark_failed(state, &job, stage, code).await;
             tracing::warn!("La Banque Postale sync failed (member={member_id}; code={code})");
         }
         Err(other) => {
-            mark_failed(state, &job, SidecarErrorCode::InternalError).await;
+            mark_failed(state, &job, stage, SidecarErrorCode::InternalError).await;
             // The type only: the message could carry a value from the payload.
             tracing::error!(
                 "La Banque Postale sync failed unexpectedly (member={member_id}; type={})",
@@ -767,7 +787,7 @@ async fn mark_running(state: &AppState, job: &SyncJob) -> JobResult<bool> {
     Ok(true)
 }
 
-async fn mark_failed(state: &AppState, job: &SyncJob, code: SidecarErrorCode) {
+async fn mark_failed(state: &AppState, job: &SyncJob, stage: Stage, code: SidecarErrorCode) {
     let outcome = async {
         let mut tx = state.db.begin().await?;
         let Some(mut current) =
@@ -792,6 +812,14 @@ async fn mark_failed(state: &AppState, job: &SyncJob, code: SidecarErrorCode) {
         current.mark_failed(code, now)?;
         session::save(&mut tx, &current, now).await?;
         tx.commit().await?;
+        history::record(
+            state,
+            job.member_id,
+            BANK.source(),
+            None,
+            Event::Failed(stage, Some(code.as_str())),
+        )
+        .await;
         Ok::<_, JobError>(())
     }
     .await;
@@ -1004,6 +1032,7 @@ async fn commit(state: &AppState, job: &SyncJob, prepared: &Prepared) -> JobResu
     current.mark_successful(synced_at)?;
     session::save(&mut tx, &current, synced_at).await?;
     tx.commit().await?;
+    history::record(state, job.member_id, BANK.source(), None, Event::Synced).await;
     Ok(Some(prepared.accounts.len()))
 }
 

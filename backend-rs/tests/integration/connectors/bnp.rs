@@ -947,6 +947,151 @@ async fn verified_cookie_renewal_survives_failed_collection_for_both_brands() {
 }
 
 #[tokio::test]
+async fn a_month_of_renewals_keeps_one_passbook_until_the_bank_ends_access() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use picsou::sync::member_sync::resync_scheduled;
+
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (_, owner) = admin(&app).await;
+    // The simulated bank accepts yesterday's jar. A real bank may end
+    // access much earlier, and a scheduled run cannot sign the member in.
+    let jar = |day: i32| {
+        STANDARD.encode(
+            json!({"v":2,"brand":"bnp","cookies":[{"name":"S","domain":"mabanque.bnpparibas",
+                "path":"/","value":format!("daily-{day}")}]})
+            .to_string(),
+        )
+    };
+    store_session(&app, BANK, owner, &jar(0)).await;
+    let mut previous = 0;
+    let mut last_balance = 0;
+    for day in 1..=31 {
+        app.clock.advance(Duration::from_secs(86_400));
+        sidecar.reset().await;
+        let (status, response) = match day {
+            8 => (502, json!({"detail":"UPSTREAM_UNAVAILABLE"})),
+            12 => (
+                200,
+                json!({"sessionState":jar(day),"collectionError":"PORTFOLIO_INCOMPLETE"}),
+            ),
+            31 => (401, json!({"detail":"SESSION_EXPIRED"})),
+            _ => {
+                last_balance = day;
+                let amount = day.to_string();
+                let savings = acct("s1", "LIVRET_A", "Savings", &amount, None, None, vec![]);
+                (
+                    200,
+                    json!({"brand":"bnp","accounts":[savings],"sessionState":jar(day)}),
+                )
+            }
+        };
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/accounts"))
+            .and(wiremock::matchers::body_json(
+                json!({"sessionState":jar(previous)}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(response))
+            .expect(1)
+            .mount(&sidecar)
+            .await;
+        resync_scheduled(&app.state, owner).await;
+        settle(&app).await;
+        sidecar.verify().await;
+        assert_eq!(sidecar.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            balances(&app).await,
+            vec![("bnp_s1".into(), Decimal::from(last_balance))]
+        );
+        // A 502 leaves the jar untouched. The failed history on day 12
+        // still carries a verified rotation for the next scheduled read.
+        if day != 8 && day != 31 {
+            previous = day;
+        }
+    }
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM balance_snapshot").await,
+        28
+    );
+    sidecar.reset().await;
+    app.clock.advance(Duration::from_secs(86_400));
+    resync_scheduled(&app.state, owner).await;
+    settle(&app).await;
+    assert!(sidecar.received_requests().await.unwrap().is_empty());
+    let events = app
+        .login_admin()
+        .await
+        .get("/api/sync/history")
+        .send()
+        .await
+        .json();
+    let rows = events.as_array().unwrap();
+    assert_eq!(rows.len(), 30);
+    assert_eq!(rows[0]["code"], "SESSION_EXPIRED");
+    assert_eq!(rows[0]["needsReauth"], true);
+    assert!(
+        rows.windows(2)
+            .any(|p| p[0]["code"] == "PORTFOLIO_INCOMPLETE" && p[1]["kind"] == "renewed")
+    );
+}
+
+#[tokio::test]
+async fn sync_history_is_private_reports_the_failed_step_and_clears_without_disconnect() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, owner) = admin(&app).await;
+    let (other, _) = member(&app, "second-owner").await;
+    store_session(&app, BANK, owner, "synthetic-secret").await;
+    let path = "/api/sync/history";
+    let initial = client.get(path).send().await;
+    assert_eq!(initial.status, 200);
+    assert_eq!(initial.json(), json!([]));
+    let since = session_of(&app, BANK, owner).await.unwrap().created_at;
+    for (stage, expected) in [
+        ("session", "session"),
+        ("collection", "collection"),
+        ("synthetic-secret", "read"),
+    ] {
+        sidecar.reset().await;
+        fail(
+            &sidecar,
+            "/accounts",
+            502,
+            json!({
+                "detail":"UPSTREAM_UNAVAILABLE","syncStage":stage,"private":"synthetic-secret"
+            }),
+        )
+        .await;
+        sync(&app, &client).await;
+        let response = client.get(path).send().await;
+        assert!(!response.text().contains("synthetic-secret"));
+        let events = response.json();
+        assert_eq!(events[0]["source"], "bnp");
+        assert_eq!(events[0]["kind"], "failed");
+        assert_eq!(events[0]["stage"], expected);
+        assert_eq!(events[0]["needsReauth"], false);
+        assert_eq!(events[0]["code"], "UPSTREAM_UNAVAILABLE");
+        assert_eq!(events[0]["startedAt"], json!(since));
+    }
+    assert_eq!(other.get(path).send().await.json(), json!([]));
+    assert_eq!(other.delete(path).send().await.status, 204);
+    assert_eq!(
+        client
+            .get(path)
+            .send()
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(client.delete(path).send().await.status, 204);
+    assert_eq!(client.get(path).send().await.json(), json!([]));
+    assert!(session_of(&app, BANK, owner).await.unwrap().active);
+}
+
+#[tokio::test]
 async fn inconclusive_checks_keep_the_original_session_for_the_next_import() {
     let sidecar = MockServer::start().await;
     let app = app_with_sidecar(URL, &sidecar).await;

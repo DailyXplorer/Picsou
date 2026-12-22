@@ -112,6 +112,9 @@ async fn renewed_cookies_survive_a_failed_read_and_the_next_scheduled_import() {
     assert_eq!(failed["lastSyncError"], "UPSTREAM_FORMAT_CHANGED");
     assert_eq!(failed["isActive"], true);
     assert_eq!(stored().await, jar("renewed"));
+    let events = client.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["stage"], "collection");
+    assert_eq!(events[1]["kind"], "renewed");
 
     sidecar.reset().await;
     Mock::given(method("POST"))
@@ -754,6 +757,10 @@ async fn last_successful_sync_survives_expiry_without_leaking_to_another_member(
     )
     .await;
     let expired = sync(&app, &client).await;
+    let events = client.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["source"], "lbp");
+    assert_eq!(events[0]["needsReauth"], true);
+    assert_eq!(events[1]["kind"], "synced");
     assert_eq!(expired["isActive"], false);
     assert_eq!(
         expired["lastSuccessfulSyncAt"],

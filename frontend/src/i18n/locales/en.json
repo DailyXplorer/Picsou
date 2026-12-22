@@ -1784,6 +1784,30 @@
     "loanTermsFailed": "The loan was created, but its terms were not saved: enter them from its page."
   },
   "sync": {
+    "history": {
+      "open": "History",
+      "title": "Sync history",
+      "lastSuccess": "Last successful sync on {{date}}",
+      "limit": "Picsou keeps the last 30 events for each direct connector. Times show how long it had been since sign-in at each check.",
+      "empty": "No events yet. Future direct connector syncs will appear here.",
+      "unavailable": "Could not load history.",
+      "signedIn": "Signed in",
+      "renewed": "Session renewed",
+      "synced": "Sync completed",
+      "failed": "Sync failed",
+      "queue": "Queueing",
+      "session": "Session check",
+      "read": "Bank request",
+      "collection": "Data collection",
+      "import": "Import into Picsou",
+      "reauth": "Sign in again",
+      "elapsed": "{{duration}} after sign-in",
+      "refresh": "Refresh history",
+      "clear": "Clear history",
+      "question": "Clear the events for all banks in this space? Connections, accounts and transactions will stay intact.",
+      "confirm": "Clear all",
+      "clearError": "Could not clear history."
+    },
     "failure": {
       "statusUnavailable": "Could not check the connection. Retry to refresh its status.",
       "code": "Technical code",
