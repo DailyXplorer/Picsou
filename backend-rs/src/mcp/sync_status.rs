@@ -92,11 +92,12 @@ type RequisitionRow = (
     String,
     Option<String>,
     Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
 );
 
 async fn banking(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<RequisitionRow> = crate::db::query_as(
-        "SELECT institution_name, institution_id, status::text, error_code, last_synced_at \
+        "SELECT institution_name, institution_id, status::text, error_code, last_synced_at, consent_valid_until \
              FROM requisition WHERE member_id = $1 ORDER BY id",
     )
     .bind(member_id)
@@ -105,22 +106,25 @@ async fn banking(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::
     if rows.is_empty() {
         return Ok(Vec::new());
     }
+    let now = state.clock.now();
     Ok(rows
         .into_iter()
         .map(
-            |(inst_name, inst_id, status_raw, error_code, last_synced_at)| {
+            |(inst_name, inst_id, status_raw, error_code, last_synced_at, deadline)| {
                 let lbl = format!(
                     "enable-banking/{}",
                     label(inst_name.as_deref(), inst_id.as_deref())
                 );
                 let no_accounts =
                     error_code.as_deref() == Some(crate::sync::enable_banking::error::NO_ACCOUNTS);
-                let reauth = status_raw == "EXPIRED" || no_accounts;
-                let status = if no_accounts {
+                // The next scheduled check may still be hours away.
+                let reauth = status_raw == "EXPIRED"
+                    || no_accounts
+                    || deadline.is_some_and(|end| end <= now);
+                let status = if reauth {
                     "NEEDS_REAUTH"
                 } else {
                     match status_raw.as_str() {
-                        "EXPIRED" => "NEEDS_REAUTH",
                         "FAILED" => "FAILED",
                         "LINKED" => "CONNECTED",
                         _ => "NOT_CONNECTED",

@@ -2021,6 +2021,17 @@ async fn sync_and_oauth2_tools_enforce_cooldown_and_session_introspection() {
     .execute(&app.state.db)
     .await
     .unwrap();
+    // The local deadline has passed but the next scheduled read has not run.
+    picsou::db::query(
+        "INSERT INTO requisition (member_id, requisition_id, institution_id, institution_name, \
+         status, consent_valid_until, created_at, updated_at) \
+         VALUES ($1, 'ended', 'Savings::FR::personal', 'Savings', 'LINKED', $2, $2, $2)",
+    )
+    .bind(mid)
+    .bind(last_success)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
     let eb_req = picsou::sync::enable_banking::requisitions::insert(
         &app.state.db,
         &picsou::sync::enable_banking::requisitions::NewRequisition {
@@ -2092,6 +2103,7 @@ async fn sync_and_oauth2_tools_enforce_cooldown_and_session_introspection() {
     assert!(!status.contains("unused-state"));
     assert!(status.contains("wise: NEEDS_REAUTH"));
     assert!(status.contains("reauth=true"));
+    assert!(status.contains("enable-banking/Savings: NEEDS_REAUTH"));
     let eb_line = status
         .lines()
         .find(|line| line.starts_with("enable-banking/TestBank:"))
