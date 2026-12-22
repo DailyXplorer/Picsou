@@ -379,7 +379,7 @@ async fn save_renewal(state: &AppState, job: &SyncJob, plain: &str) -> JobResult
     session::save(&mut tx, &current, now).await?;
     tx.commit().await?;
     if plain != job.plain_state {
-        history::record(state, job.member_id, BANK.source(), None, Event::Renewed).await;
+        history::record(state, job.member_id, BANK, None, Event::Renewed).await;
     }
     Ok(())
 }
@@ -594,7 +594,7 @@ async fn store_session(
         .await?;
         tx.commit().await?;
     }
-    history::record(state, member_id, BANK.source(), None, Event::SignedIn).await;
+    history::record(state, member_id, BANK, None, Event::SignedIn).await;
     get_status(state, member_id).await
 }
 
@@ -648,7 +648,7 @@ async fn queue_existing(state: &AppState, member_id: i64) -> AppResult<Option<Lb
         history::record(
             state,
             member_id,
-            BANK.source(),
+            BANK,
             None,
             Event::Failed(Stage::Session, Some("INVALID_SESSION_STATE")),
         )
@@ -815,7 +815,7 @@ async fn mark_failed(state: &AppState, job: &SyncJob, stage: Stage, code: Sideca
         history::record(
             state,
             job.member_id,
-            BANK.source(),
+            BANK,
             None,
             Event::Failed(stage, Some(code.as_str())),
         )
@@ -1032,7 +1032,7 @@ async fn commit(state: &AppState, job: &SyncJob, prepared: &Prepared) -> JobResu
     current.mark_successful(synced_at)?;
     session::save(&mut tx, &current, synced_at).await?;
     tx.commit().await?;
-    history::record(state, job.member_id, BANK.source(), None, Event::Synced).await;
+    history::record(state, job.member_id, BANK, None, Event::Synced).await;
     Ok(Some(prepared.accounts.len()))
 }
 

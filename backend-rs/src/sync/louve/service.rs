@@ -16,6 +16,10 @@ use crate::db::{AsDbHandle, DbHandle};
 use crate::error::AppResult;
 use crate::ledger::members;
 use crate::ledger::sidecar::{SidecarErrorCode, SourceSyncResult, SyncStatus};
+use crate::sync::{
+    history::{self, Event},
+    member_sync::Source,
+};
 
 /// The source name in the member sync.
 pub const SOURCE: &str = "louve";
@@ -234,6 +238,7 @@ async fn store_grant(
     let encrypted = state.crypto.encrypt(plain)?;
     repo::store_grant(&mut tx, row.id, &encrypted, state.clock.now()).await?;
     tx.commit().await?;
+    history::record(state, member_id, Source::Louve, None, Event::SignedIn).await;
     Ok(previous)
 }
 
@@ -255,7 +260,30 @@ pub async fn sync(state: &AppState, member_id: i64) -> LouveResult<ConnectionSta
         connection_id: row.id,
         generation: row.grant_generation,
     };
-    match run_sync(state, run).await {
+    let result = run_sync(state, run).await;
+    // A superseded or busy grant did not run an import for this connection.
+    let result = if matches!(
+        &result,
+        Err(Failure::Sync {
+            kind: Kind::Transient(_),
+            ..
+        })
+    ) {
+        result
+    } else {
+        history::imported(
+            state,
+            member_id,
+            Source::Louve,
+            result,
+            |error| match error {
+                Failure::Sync { code, .. } => Some(code.as_str()),
+                Failure::App(_) => None,
+            },
+        )
+        .await
+    };
+    match result {
         Ok(()) => {}
         Err(
             failure @ Failure::Sync {
@@ -356,6 +384,9 @@ async fn fresh_state(state: &AppState, run: Run, refused: Option<&str>) -> Louve
         let locked = current(&mut tx.as_handle(), run).await?;
         repo::store_tokens(&mut tx, locked.id, &encrypted, state.clock.now()).await?;
         tx.commit().await?;
+        if next != plain {
+            history::record(state, run.member_id, Source::Louve, None, Event::Renewed).await;
+        }
         Ok(next)
     }
     .await;

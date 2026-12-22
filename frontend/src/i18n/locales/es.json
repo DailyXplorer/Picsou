@@ -1400,11 +1400,12 @@
   },
   "sync": {
     "history": {
+      "all": "Todo",
       "open": "Historial",
       "title": "Historial de sincronización",
       "lastSuccess": "Última sincronización correcta el {{date}}",
-      "limit": "Picsou guarda los últimos 30 eventos de cada conexión directa. Las duraciones indican el tiempo desde el inicio de sesión hasta cada comprobación.",
-      "empty": "Todavía no hay eventos. Aquí aparecerán las próximas sincronizaciones de conexiones directas.",
+      "limit": "Se muestran los últimos 30 eventos. Selecciona un banco para ver sus últimos 30 eventos.",
+      "empty": "Todavía no hay eventos. Las próximas sincronizaciones aparecerán aquí.",
       "unavailable": "No se pudo cargar el historial.",
       "signedIn": "Sesión iniciada",
       "renewed": "Sesión renovada",
@@ -1903,6 +1904,7 @@
     },
     "all": {
       "title": "Sincronizar cuentas",
+      "retryPlan": "Volver a cargar el plan de sincronización",
       "syncAll": "Sincronizar todo",
       "noConnections": "Sin conexiones de sincronización activas",
       "lastSuccess": "Última sincronización correcta",

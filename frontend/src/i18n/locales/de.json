@@ -1400,11 +1400,12 @@
   },
   "sync": {
     "history": {
+      "all": "Alle",
       "open": "Verlauf",
       "title": "Synchronisierungsverlauf",
       "lastSuccess": "Letzte erfolgreiche Synchronisierung am {{date}}",
-      "limit": "Picsou speichert die letzten 30 Ereignisse pro direkter Bankanbindung. Die Zeitangaben zeigen den Abstand zwischen Anmeldung und Prüfung.",
-      "empty": "Noch keine Ereignisse. Künftige Synchronisierungen direkter Bankanbindungen erscheinen hier.",
+      "limit": "Die letzten 30 Ereignisse werden angezeigt. Wähle eine Bank aus, um ihre letzten 30 Ereignisse zu sehen.",
+      "empty": "Noch keine Ereignisse. Künftige Synchronisierungen erscheinen hier.",
       "unavailable": "Der Verlauf konnte nicht geladen werden.",
       "signedIn": "Angemeldet",
       "renewed": "Sitzung erneuert",
@@ -1903,6 +1904,7 @@
     },
     "all": {
       "title": "Konten synchronisieren",
+      "retryPlan": "Synchronisierungsplan neu laden",
       "syncAll": "Alle synchronisieren",
       "noConnections": "Keine aktiven Sync-Verbindungen",
       "lastSuccess": "Letzte erfolgreiche Synchronisierung",

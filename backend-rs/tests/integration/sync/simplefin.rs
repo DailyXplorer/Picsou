@@ -676,6 +676,11 @@ async fn a_revoked_access_says_session_expired_and_marks_the_connection_error() 
     assert_eq!(result.status, SyncStatus::NeedsReauth);
     assert_eq!(result.source, "simplefin");
     assert_eq!(result.message, "Reauthentication required");
+    let events = f.admin.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["source"], "simplefin");
+    assert_eq!(events[0]["kind"], "failed");
+    assert_eq!(events[0]["stage"], "session");
+    assert_eq!(events[0]["needsReauth"], true);
 }
 
 #[tokio::test]

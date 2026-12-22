@@ -1005,6 +1005,23 @@ async fn a_month_of_renewals_keeps_one_passbook_until_the_bank_ends_access() {
         );
         // A 502 leaves the jar untouched. The failed history on day 12
         // still carries a verified rotation for the next scheduled read.
+        // Each rotation and each terminal outcome has its own entry. By
+        // day 31 the pair for day 12 has fallen outside the 30-event window.
+        if day == 12 {
+            let events = app
+                .login_admin()
+                .await
+                .get("/api/sync/history")
+                .send()
+                .await
+                .json();
+            assert_eq!(events[0]["kind"], "failed");
+            assert_eq!(events[0]["stage"], "collection");
+            assert_eq!(events[0]["code"], "PORTFOLIO_INCOMPLETE");
+            assert_eq!(events[0]["needsReauth"], false);
+            assert_eq!(events[1]["kind"], "renewed");
+            assert_eq!(events[2]["kind"], "synced");
+        }
         if day != 8 && day != 31 {
             previous = day;
         }
@@ -1029,10 +1046,15 @@ async fn a_month_of_renewals_keeps_one_passbook_until_the_bank_ends_access() {
     assert_eq!(rows.len(), 30);
     assert_eq!(rows[0]["code"], "SESSION_EXPIRED");
     assert_eq!(rows[0]["needsReauth"], true);
+    assert!(rows.iter().all(|row| row["code"] != "PORTFOLIO_INCOMPLETE"));
+    // The failed expiry check is preceded by 14 full days of renewals
+    // and imports, and the final import from the day before those.
     assert!(
-        rows.windows(2)
-            .any(|p| p[0]["code"] == "PORTFOLIO_INCOMPLETE" && p[1]["kind"] == "renewed")
+        rows[1..]
+            .chunks_exact(2)
+            .all(|pair| { pair[0]["kind"] == "synced" && pair[1]["kind"] == "renewed" })
     );
+    assert_eq!(rows[29]["kind"], "synced");
 }
 
 #[tokio::test]

@@ -54,6 +54,11 @@ function mockStatusEndpoints(exchanges: unknown[] = [], sidecars?: Map<string, u
   apiGet.mockImplementation((url: string) => {
     if (sidecars?.has(url)) return Promise.resolve({ data: sidecars.get(url) })
     switch (url) {
+      case '/sync/plan':
+        return Promise.resolve({ data: [
+          'revolut', 'enable-banking', 'trade-republic', ...Object.values(SIDECAR_PROVIDER_TO_CONNECTOR_ID),
+          'ibkr', 'wise', 'yomoni', 'simplefin', 'louve', 'degiro', 'wallets', 'crypto-exchanges',
+        ].map(source => ({ source, signInCodes: ['SESSION_EXPIRED', 'INVALID_SESSION_STATE'] })) })
       case '/sync/status':
         return Promise.resolve({ data: banksFixture })
       case '/crypto/exchange/status':
@@ -698,6 +703,41 @@ describe('SyncAllModal session providers', () => {
     expect(navigate).not.toHaveBeenCalled()
   })
 
+  it('uses the server plan for order, inclusion and sign-in policy', async () => {
+    const active = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
+    const plan = [
+      { source: 'bnp', signInCodes: [] },
+      { source: 'amundi', signInCodes: [] },
+      { source: 'cic', signInCodes: ['INVALID_CREDENTIALS'] },
+    ]
+    mockStatusEndpoints([], new Map<string, unknown>([
+      ['/sync/plan', plan], ['/amundi/status', active], ['/bnp/status', active], ['/lbp/status', active],
+      ['/cic/status', { ...active, syncStatus: 'FAILED', lastSyncError: 'INVALID_CREDENTIALS' }],
+    ]))
+    apiPost.mockResolvedValue({ data: active })
+    renderModal()
+    await screen.findByText('BNP Paribas / Hello bank!')
+    await screen.findByText('Amundi')
+    await screen.findByText('La Banque Postale')
+    fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(2))
+    expect(apiPost.mock.calls.map(([url]) => url)).toEqual(['/bnp/sync', '/amundi/sync'])
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('rejects duplicate plan entries and can reload the plan without contacting a bank', async () => {
+    const step = { source: 'amundi', signInCodes: [] }
+    const routes = new Map<string, unknown>([['/sync/plan', [step, step]]])
+    mockStatusEndpoints([], routes)
+    amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
+    renderModal()
+    const retry = await screen.findByRole('button', { name: 'sync.all.retryPlan' })
+    routes.set('/sync/plan', [step])
+    fireEvent.click(retry)
+    expect(await screen.findByRole('button', { name: /sync\.all\.syncAll/ })).not.toHaveAttribute('aria-disabled')
+    expect(apiPost).not.toHaveBeenCalled()
+  })
+
   it('syncs each registered sidecar once and releases every row after a batch', async () => {
     const ids = Object.values(SIDECAR_PROVIDER_TO_CONNECTOR_ID)
     const active = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
@@ -712,6 +752,29 @@ describe('SyncAllModal session providers', () => {
     for (const id of ids) expect(apiPost).toHaveBeenCalledWith(`/${id}/sync`)
     await waitFor(() => rows().forEach(button => expect(button).not.toHaveAttribute('aria-disabled')))
     expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['ibkr', 'Interactive Brokers'], ['wise', 'Wise Jars'], ['simplefin', 'SimpleFIN'],
+    ['yomoni', 'Yomoni'], ['degiro', 'DEGIRO'], ['louve', 'Louve Invest'],
+  ])('keeps an unavailable %s status out of the batch and retries only the status', async (id, name) => {
+    accountsFixture = [{ ...AMUNDI_ACCOUNT, provider: name }]
+    const normal = apiGet.getMockImplementation()!
+    let offline = true
+    apiGet.mockImplementation((url: string) => {
+      if (url !== `/${id}/status`) return normal(url)
+      return offline ? Promise.reject(new Error('private bank detail'))
+        : Promise.resolve({ data: { connected: true, isActive: true, lastSyncedAt: null, status: 'CONNECTED' } })
+    })
+    renderModal()
+    const row = within((await screen.findByText(name)).closest('li') as HTMLElement)
+    expect(await row.findByText('sync.failure.statusUnavailable')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /sync\.all\.syncAll/ })).toHaveAttribute('aria-disabled', 'true')
+    offline = false
+    fireEvent.click(row.getByRole('button', { name: 'common.retry' }))
+    expect(await row.findByRole('button', { name: 'sync.all.syncOne' })).toBeInTheDocument()
+    expect(navigate).not.toHaveBeenCalled()
+    expect(apiPost).not.toHaveBeenCalled()
   })
 
   it('re-reads an unavailable status without attempting a login or a sync', async () => {
@@ -1712,7 +1775,7 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
   })
 })
 
-describe('Direct bank sync history', () => {
+describe('Shared bank sync history', () => {
   beforeEach(() => {
     apiGet.mockReset()
     apiDelete.mockReset()
@@ -1726,6 +1789,8 @@ describe('Direct bank sync history', () => {
       { ...row, kind: 'renewed' },
       { ...row, kind: 'synced', at: '2026-04-04T10:00:00Z' },
       { ...row, source: 'bricks', kind: 'synced', startedAt: null },
+      ...['ibkr', 'wise', 'yomoni', 'simplefin', 'louve', 'enable-banking'].map(source =>
+        ({ ...row, source, kind: 'synced', startedAt: null })),
       { ...row, kind: 'failed', source: 'revolut', needsReauth: true, stage: 'session', code: 'SESSION_EXPIRED' },
     ]]]))
     apiDelete.mockResolvedValue({ data: null })
@@ -1735,6 +1800,11 @@ describe('Direct bank sync history', () => {
     expect(await screen.findByText('sync.history.collection')).toBeInTheDocument()
     expect(screen.getByText('UPSTREAM_UNAVAILABLE')).toBeInTheDocument()
     expect(screen.getByText('sync.history.renewed')).toBeInTheDocument()
+    const all = screen.getByRole('list', { name: 'sync.history.all' })
+    expect(within(all).getAllByRole('listitem')).toHaveLength(11)
+    expect(within(all).getByText('Wise Jars')).toBeInTheDocument()
+    expect(within(all).getByText('Revolut')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'BNP Paribas / Hello bank!' }))
     expect(screen.getByText('sync.history.lastSuccess')).toBeInTheDocument()
     expect(screen.getAllByText('sync.history.elapsed').length).toBeGreaterThan(0)
     fireEvent.click(screen.getByRole('button', { name: 'Bricks' }))
@@ -1743,6 +1813,8 @@ describe('Direct bank sync history', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Revolut' }))
     expect(screen.getByText('sync.history.reauth')).toBeInTheDocument()
     expect(screen.queryByText('UPSTREAM_UNAVAILABLE')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'sync.history.all' }))
+    expect(screen.getByText('UPSTREAM_UNAVAILABLE')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'sync.history.clear' }))
     expect(apiDelete).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'sync.history.confirm' }))

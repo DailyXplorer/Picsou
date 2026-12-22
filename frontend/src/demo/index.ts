@@ -1,3 +1,4 @@
+import { BANK_CONNECTOR_IDS } from '@/lib/connector-report'
 import type { AxiosResponse, InternalAxiosRequestConfig } from 'axios'
 import type {
   Account,
@@ -1532,6 +1533,10 @@ const DEMO_INSTITUTIONS = [
 // With everything on, a second connection has failed: retrying it fails again, as an expired
 // consent does, reconnecting sends to the bank, and deleting it takes it off the list.
 let demoFailedConnectionShown = DEMO_EVERYTHING
+// The offline demo has no scheduler. Only its synthetic sources can run.
+handlers.set(key('GET', '/sync/plan'), () =>
+  [...BANK_CONNECTOR_IDS, 'ibkr', 'simplefin', 'wise', 'yomoni', 'louve', 'crypto-exchanges', 'wallets']
+    .map(source => ({ source, signInCodes: ['SESSION_EXPIRED'] })))
 handlers.set(key('GET', '/sync/history'), () => [])
 handlers.set(key('DELETE', '/sync/history'), () => null)
 handlers.set(key('GET', '/sync/status'), () =>

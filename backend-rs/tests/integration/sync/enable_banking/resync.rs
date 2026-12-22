@@ -413,6 +413,10 @@ async fn retry_on_an_authorized_empty_session_marks_no_accounts_and_stops_furthe
             .await
             .unwrap();
     assert_eq!(error_code.as_deref(), Some("ENABLE_BANKING_NO_ACCOUNTS"));
+    let events = b.admin.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["stage"], "collection");
+    assert_eq!(events[0]["code"], "ENABLE_BANKING_NO_ACCOUNTS");
+    assert_eq!(events[0]["needsReauth"], true);
 
     // Subsequent scheduled retries must not hit Enable Banking again, even past the cooldown.
     b.app.clock.advance(past_cooldown);

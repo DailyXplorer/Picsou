@@ -80,23 +80,33 @@ import type {
   WiseConnectionStatus,
 } from '@/types/api'
 
-// --- Bank sync and direct connector history ---
+// --- Bank sync and shared connector history ---
+
+// Keep the server's dispatch order. A duplicate step must never fire two
+// requests, even if an older client cannot recognise a newly added source.
+const manualPlan = z.array(z.object({
+  source: z.string().regex(/^[a-z][a-z0-9-]*$/),
+  signInCodes: z.array(z.string()),
+})).min(1).refine(steps => new Set(steps.map(step => step.source)).size === steps.length)
 
 const historyEntry = z.object({
-  // Bricks uses the shared Rust importer but has no error-report form.
-  source: z.enum([...BANK_CONNECTOR_IDS, 'bricks'] as const),
+  // Approved sync sources include connectors without an error-report form.
+  source: z.enum([...BANK_CONNECTOR_IDS, 'bricks', 'ibkr', 'simplefin', 'wise', 'yomoni', 'louve',
+    'crypto-exchanges', 'wallets', 'finary'] as const),
   at: z.string().datetime({ offset: true }),
   startedAt: z.string().datetime({ offset: true }).nullable(),
   kind: z.enum(['signedIn', 'renewed', 'synced', 'failed']),
   stage: z.enum(['queue', 'session', 'read', 'collection', 'import']).nullable(),
   code: z.string().nullable().transform(code =>
-    code === 'LOCAL_SESSION_MISSING' || code === 'REVOLUT_TIMEOUT' ? code : sanitizeConnectorErrorCode(code)),
+    code === 'LOCAL_SESSION_MISSING' || code === 'REVOLUT_TIMEOUT' || code === 'REAUTH_REQUIRED' ? code : sanitizeConnectorErrorCode(code)),
   needsReauth: z.boolean(),
 })
 
 export type SyncHistoryEntry = z.infer<typeof historyEntry>
 
 export const bankSyncApi = {
+  plan: () => api.get<unknown>('/sync/plan', { skipGlobalErrorRedirect: true })
+    .then(r => manualPlan.parse(r.data)),
   history: () => api.get<unknown>('/sync/history', { skipGlobalErrorRedirect: true })
     .then(r => historyEntry.array().parse(r.data)),
   clearHistory: () => api.delete('/sync/history', { skipGlobalErrorRedirect: true }),

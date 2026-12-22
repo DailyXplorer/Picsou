@@ -11,12 +11,10 @@ import type { SyncHistoryEntry } from '@/features/sync/api'
 import { formatDateTime, getLocale } from '@/lib/utils'
 
 const otherNames: Record<string, string> = {
-  amex: 'American Express',
   bricks: 'Bricks',
-  corum: 'CORUM',
-  'premiere-brique': 'La Première Brique',
+  'enable-banking': 'Enable Banking',
+  finary: 'Finary',
   revolut: 'Revolut',
-  sofidy: 'Sofidy',
   'trade-republic': 'Trade Republic',
 }
 
@@ -34,12 +32,13 @@ function elapsed(row: SyncHistoryEntry) {
     .filter(Boolean).join(' ')
 }
 
-function Observation({ row }: { row: SyncHistoryEntry }) {
+function Observation({ row, provider }: { row: SyncHistoryEntry; provider?: string }) {
   const { t } = useTranslation()
   const age = elapsed(row)
   const failed = row.kind === 'failed'
   return (
     <li className="flex min-w-0 flex-col gap-1 border-b border-[var(--color-border)] py-3 last:border-b-0">
+      {provider && <Text type="supporting" color="secondary">{provider}</Text>}
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <Text weight="semibold">{t(`sync.history.${row.kind}`)}</Text>
         <Text type="supporting" color="secondary">{formatDateTime(row.at)}</Text>
@@ -69,11 +68,14 @@ export function SyncHistory({ providers, onBack, onClose }: Props) {
   const [confirm, setConfirm] = useState(false)
   const entries = history.data ?? []
   const sources = [...new Set(entries.map(row => row.source))]
-  const source = sources.find(id => id === selected) ?? sources[0]
-  const rows = entries.filter(row => row.source === source)
-  const success = rows.find(row => row.kind === 'synced')
+  const source = sources.length === 1 ? sources[0] : sources.find(id => id === selected)
+  // The API already orders events across sources, including simultaneous
+  // completions. A member can filter down to all 30 events for one connector.
+  const rows = source ? entries.filter(row => row.source === source) : entries.slice(0, 30)
+  const success = source && rows.find(row => row.kind === 'synced')
   const name = (id: string) => providers.find(p => p.type === id)?.name
-    ?? otherNames[id] ?? id
+    ?? otherNames[id] ?? (id === 'wallets' ? t('sync.wallets.title')
+      : id === 'crypto-exchanges' ? t('sync.exchanges.title') : id)
 
   return (
     <DialogLayout
@@ -104,11 +106,15 @@ export function SyncHistory({ providers, onBack, onClose }: Props) {
           <Text role="alert">{t('sync.history.unavailable')}</Text>
           <Button label={t('common.retry')} variant="secondary" onClick={() => void history.refetch()} />
         </>
-      ) : !source ? (
+      ) : entries.length === 0 ? (
         <Text color="secondary">{t('sync.history.empty')}</Text>
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2">
+            {sources.length > 1 && (
+              <Button label={t('sync.history.all')} aria-pressed={!source}
+                variant={!source ? 'primary' : 'secondary'} size="sm" onClick={() => setSelected(undefined)} />
+            )}
             {sources.map(id => (
               <Button key={id} label={name(id)} aria-pressed={id === source}
                 variant={id === source ? 'primary' : 'secondary'} size="sm" onClick={() => setSelected(id)} />
@@ -120,8 +126,8 @@ export function SyncHistory({ providers, onBack, onClose }: Props) {
           </div>
           <Button icon={<Icon icon={ArrowClockwise} />} variant="ghost" label={t('sync.history.refresh')}
             isLoading={history.isFetching} onClick={() => void history.refetch()} />
-          <ol className="flex flex-col" aria-label={name(source)}>
-            {rows.map((row, i) => <Observation key={`${source}-${i}`} row={row} />)}
+          <ol className="flex flex-col" aria-label={source ? name(source) : t('sync.history.all')}>
+            {rows.map((row, i) => <Observation key={`${row.source}-${i}`} row={row} provider={source ? undefined : name(row.source)} />)}
           </ol>
         </>
       )}

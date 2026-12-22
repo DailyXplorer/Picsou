@@ -58,7 +58,7 @@ of a connection removes that connection too.
 
 ## How it works
 
-[Sync history](bank-sync.md#direct-sync-history) records a saved replacement before a subsequent collection failure. A renewal does not advance the last successful import.
+[Sync history](bank-sync.md#sync-history) records a saved replacement before a subsequent collection failure. A renewal does not advance the last successful import.
 
 ```
 Sync page (La Banque Postale tab)

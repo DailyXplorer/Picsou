@@ -502,6 +502,10 @@ async fn an_authorized_empty_session_marks_no_accounts_and_stops_background_retr
     let list = b.admin.get("/api/sync/status").send().await.json();
     assert_eq!(list[0]["status"], "FAILED");
     assert_eq!(list[0]["errorCode"], "ENABLE_BANKING_NO_ACCOUNTS");
+    let events = b.admin.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["stage"], "collection");
+    assert_eq!(events[0]["code"], "ENABLE_BANKING_NO_ACCOUNTS");
+    assert_eq!(events[0]["needsReauth"], true);
 
     // Background retries skip this requisition: no further GET /sessions/sess-1 is sent.
     let retry = retry_failed_reporting(&b.app.state, b.member_id).await;

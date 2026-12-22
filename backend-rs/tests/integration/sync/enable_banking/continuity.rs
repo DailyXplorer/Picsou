@@ -145,6 +145,11 @@ async fn an_explicitly_revoked_session_never_reads_its_old_accounts() {
     let result = resync_all_reporting(&b.app.state, b.member_id).await;
     assert_eq!(result.status, SyncStatus::Failed);
     assert_eq!(status_of(&b.app, id).await.0, "EXPIRED");
+    let events = b.admin.get("/api/sync/history").send().await.json();
+    assert_eq!(events[0]["source"], "enable-banking");
+    assert_eq!(events[0]["kind"], "failed");
+    assert_eq!(events[0]["stage"], "session");
+    assert_eq!(events[0]["needsReauth"], true);
     assert!(
         b.server
             .received_requests()

@@ -20,7 +20,7 @@ Trade Republic and Bourse Direct.
 
 ## How it works
 
-[Sync history](bank-sync.md#direct-sync-history) distinguishes a failed portfolio request from an expired session. A superseded response cannot report a successful import.
+[Sync history](bank-sync.md#sync-history) distinguishes a failed portfolio request from an expired session. A superseded response cannot report a successful import.
 
 ### Architecture
 

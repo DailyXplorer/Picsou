@@ -1,6 +1,8 @@
 # Feature: SimpleFIN sync
 
-> Last updated: 2026-11-07
+> Last updated: 2026-12-22
+
+[Sync history](bank-sync.md#sync-history) covers manual and scheduled imports. A connection in the ERROR state remains eligible for a later attempt. A failed status lookup offers a retry.
 
 ## Context
 

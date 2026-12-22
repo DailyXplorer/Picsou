@@ -5,7 +5,8 @@ use chrono::{DateTime, Utc};
 use http::StatusCode;
 use serde::Serialize;
 
-use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode};
+use crate::ledger::sidecar::{SidecarErrorCode, SourceSyncResult};
+use crate::sync::member_sync::Source;
 use crate::{AppState, auth::Auth, db, error::AppResult};
 
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +41,9 @@ pub(crate) enum Event<'a> {
 // code, raw HTTP errors, identifiers, or a token fingerprint.
 fn safe_code(code: &str) -> Option<&'static str> {
     match code {
+        "ENABLE_BANKING_SESSION_EXPIRED" => Some("ENABLE_BANKING_SESSION_EXPIRED"),
+        "ENABLE_BANKING_NO_ACCOUNTS" => Some("ENABLE_BANKING_NO_ACCOUNTS"),
+        "REAUTH_REQUIRED" => Some("REAUTH_REQUIRED"),
         "LOCAL_SESSION_MISSING" => Some("LOCAL_SESSION_MISSING"),
         "HUMAN_VERIFICATION_REQUIRED" => Some("HUMAN_VERIFICATION_REQUIRED"),
         "REVOLUT_TIMEOUT" => Some("REVOLUT_TIMEOUT"),
@@ -47,13 +51,38 @@ fn safe_code(code: &str) -> Option<&'static str> {
     }
 }
 
+/// Synchronous importers return different data and errors to their callers.
+/// Observe their terminal result once, preserving the original return value.
+/// Call only after a connection was found and the import transaction ended.
+pub(crate) async fn imported<T, E>(
+    state: &AppState,
+    member: i64,
+    source: Source,
+    result: Result<T, E>,
+    error_code: impl FnOnce(&E) -> Option<&str>,
+) -> Result<T, E> {
+    let event = match &result {
+        Ok(_) => Event::Synced,
+        Err(error) => Event::Failed(Stage::Read, error_code(error)),
+    };
+    record(state, member, source, None, event).await;
+    result
+}
+
 pub(crate) async fn record(
     state: &AppState,
     member: i64,
-    source: &'static str,
+    source: impl Into<Source>,
     started: Option<DateTime<Utc>>,
     event: Event<'_>,
 ) {
+    // The same typed registry drives scheduling and diagnostics. Retries
+    // belong to the original connection and must not invent another bank.
+    let source = match source.into() {
+        Source::EnableBankingRetry => Source::EnableBanking,
+        source => source,
+    }
+    .id();
     // Separate transaction after the authoritative write. A full history
     // table or a failed cleanup must never roll back a renewed grant.
     if append(state, member, source, started, event).await.is_err() {
@@ -73,7 +102,17 @@ async fn append(
         Event::SignedIn => ("signedIn", None, None),
         Event::Renewed => ("renewed", None, None),
         Event::Synced => ("synced", None, None),
-        Event::Failed(step, raw) => ("failed", Some(step.name()), raw.and_then(safe_code)),
+        Event::Failed(step, raw) => {
+            let code = raw.and_then(safe_code);
+            let stage = match (step, code) {
+                (Stage::Read, _) if SourceSyncResult::requires_sign_in(source, code, None) => {
+                    Stage::Session
+                }
+                (Stage::Read, Some("PORTFOLIO_INCOMPLETE")) => Stage::Collection,
+                _ => step,
+            };
+            ("failed", Some(stage.name()), code)
+        }
     };
     let mut tx = state.db.begin().await?;
     // A Revolut login may reuse its storage row. Carry forward only a
@@ -134,10 +173,7 @@ pub(crate) async fn list(State(state): State<AppState>, auth: Auth) -> AppResult
         let Some(code) = entry.code.as_deref() else {
             continue;
         };
-        entry.needs_reauth = match (SidecarBank::from_source(&entry.source), code.parse()) {
-            (Some(bank), Ok(error)) => bank.needs_reauth(error),
-            _ => matches!(code, "SESSION_EXPIRED" | "LOCAL_SESSION_MISSING"),
-        };
+        entry.needs_reauth = SourceSyncResult::requires_sign_in(&entry.source, Some(code), None);
     }
     Ok(Json(entries))
 }

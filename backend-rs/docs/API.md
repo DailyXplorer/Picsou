@@ -1338,9 +1338,17 @@ answer `400` for a recurring plan: they count towards a deadline it does not hav
 
 ### 8. Bank sync
 
+#### `GET /api/sync/plan`
+
+Returns the manual steps in scheduler order. Each step contains a fixed
+`source` slug and the `signInCodes` that require user action for this source.
+The plan excludes internal retries and Finary's interactive preview. It reads
+no account data and starts no imports. Manual requests keep their existing
+permission checks, rate limits and interactive confirmation steps.
+
 #### `GET /api/sync/history`
 
-Returns the signed-in member's recent direct connector events, newest first.
+Returns the signed-in member's recent connector events (up to 30 per source), newest first.
 Each entry has a connector slug (`source`), timestamp (`at`), optional sign-in
 time (`startedAt`), `kind` (`signedIn`, `renewed`, `synced` or `failed`),
 nullable `stage` and `code`, and a `needsReauth` flag for that event.
@@ -1348,7 +1356,7 @@ An empty history returns an empty list. No bank request runs.
 
 #### `DELETE /api/sync/history`
 
-Clears this member's diagnostic events for all direct connectors and returns
+Clears this member's diagnostic events for all connectors and returns
 204. This leaves connection state and imported data intact.
 
 #### Enable Banking

@@ -36,6 +36,18 @@ pub(crate) enum Source {
     Louve,
 }
 
+impl From<SidecarBank> for Source {
+    fn from(bank: SidecarBank) -> Self {
+        Self::Direct(Connector::Bank(bank))
+    }
+}
+
+impl From<Connector> for Source {
+    fn from(connector: Connector) -> Self {
+        Self::Direct(connector)
+    }
+}
+
 impl Source {
     pub(crate) const fn id(self) -> &'static str {
         match self {

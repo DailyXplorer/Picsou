@@ -365,7 +365,7 @@ impl<S: SyncStrategy> SyncTemplate<S> {
             history::record(
                 state,
                 job.member_id,
-                self.bank.source(),
+                self.bank,
                 Some(current.created_at),
                 Event::Renewed,
             )
@@ -429,7 +429,7 @@ impl<S: SyncStrategy> SyncTemplate<S> {
                 history::record(
                     state,
                     member_id,
-                    self.bank.source(),
+                    self.bank,
                     Some(current.created_at),
                     Event::Failed(Stage::Session, Some("INVALID_SESSION_STATE")),
                 )
@@ -747,7 +747,7 @@ impl<S: SyncStrategy> SyncTemplate<S> {
             history::record(
                 state,
                 job.member_id,
-                self.bank.source(),
+                self.bank,
                 Some(current.created_at),
                 Event::SignedIn,
             )
@@ -810,7 +810,7 @@ impl<S: SyncStrategy> SyncTemplate<S> {
         history::record(
             state,
             job.member_id,
-            self.bank.source(),
+            self.bank,
             Some(current.created_at),
             Event::Synced,
         )
@@ -861,7 +861,7 @@ impl<S: SyncStrategy> SyncTemplate<S> {
             history::record(
                 state,
                 job.member_id,
-                self.bank.source(),
+                self.bank,
                 Some(current.created_at),
                 Event::Failed(stage, Some(code.as_str())),
             )

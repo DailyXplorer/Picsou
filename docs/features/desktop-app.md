@@ -170,7 +170,7 @@ no external database process, and no bundled PostgreSQL server.
 
 ### Bank connectors & sidecars (#589)
 
-The [direct sync history](bank-sync.md#direct-sync-history) uses the local database. The BNP bridge distinguishes a session check from account collection on failed refreshes.
+The [sync history](bank-sync.md#sync-history) uses the local database. The BNP bridge distinguishes a session check from account collection on failed refreshes.
 
 - **Six pure-HTTP connectors run natively in-process in Rust** (`bourso-auth`, `cic-auth`,
   `cmes-auth`, `degiro-auth`, `natixis-auth`, `sofidy-auth`): `supervisor.rs` enables

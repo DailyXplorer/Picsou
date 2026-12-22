@@ -3,6 +3,7 @@
 
 use crate::db::AsDbHandle;
 use crate::db::DbHandle;
+use crate::sync::{history, member_sync::Source};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,7 +15,7 @@ use std::collections::HashMap;
 use super::connection::{self, IbkrConnection};
 use super::flex::{self, IbkrAccountData, IbkrPosition, IbkrTrade};
 use super::response::IbkrConnectionStatusResponse;
-use super::{SESSION_EXPIRED, SOURCE, masked_account, sync_error, sync_error_message};
+use super::{SESSION_EXPIRED, masked_account, sync_error, sync_error_message};
 use crate::AppState;
 use crate::error::{AppError, AppResult};
 use crate::ledger::accounts::{self, NewAccount};
@@ -25,7 +26,7 @@ use crate::ledger::model::{
     Account, AccountType, HoldingDraft, NewTransaction, TransactionType, normalize_isin,
 };
 use crate::ledger::prices::PriceNeeds;
-use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
+use crate::ledger::sidecar::SourceSyncResult;
 use crate::ledger::sync_values::{java_is_blank, java_trim};
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::ledger::{holdings, members, reconstruct, transactions};
@@ -134,43 +135,31 @@ pub async fn sync(state: &AppState, member_id: i64) -> AppResult<Vec<Value>> {
 /// The daily and member-wide sync: SKIPPED_NOT_CONNECTED without a connection, and every
 /// failure reported rather than raised.
 pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncResult {
-    let outcome = async {
-        match connection::find_by_member(&state.db, member_id).await? {
-            None => Ok(false),
-            Some(connection) => sync_with_connection(state, &connection, member_id)
-                .await
-                .map(|_| true),
-        }
-    }
-    .await;
-    match outcome {
-        Ok(false) => result(SyncStatus::SkippedNotConnected, "No connection"),
-        Ok(true) => result(SyncStatus::Synced, ""),
-        Err(error) => match sync_error_message(&error) {
-            Some((code, message)) => {
-                SourceSyncResult::from_sync_exception(SOURCE, code, Some(message))
-            }
-            None => {
-                tracing::error!(
-                    "IBKR scheduled sync failed unexpectedly for member {member_id}: {error}"
-                );
-                result(SyncStatus::Failed, "Unexpected sync error")
-            }
-        },
-    }
-}
-
-fn result(status: SyncStatus, message: &str) -> SourceSyncResult {
-    SourceSyncResult {
-        source: SOURCE.to_owned(),
-        status,
-        message: message.to_owned(),
-    }
+    crate::sync::member_sync::sync_stored(
+        Source::Ibkr,
+        connection::find_by_member(&state.db, member_id).await,
+        |stored| &stored.status,
+        |stored| async move { sync_with_connection(state, &stored, member_id).await },
+        |e| sync_error_message(e).and_then(|(code, _)| code),
+    )
+    .await
 }
 
 /// After rollback, record a refusal or a generic failure only for the credentials we tried.
 /// The caller still receives the sync error if the connection changed or the status write failed.
 async fn sync_with_connection(
+    state: &AppState,
+    connection: &IbkrConnection,
+    member_id: i64,
+) -> AppResult<Vec<Value>> {
+    let result = run_import(state, connection, member_id).await;
+    history::imported(state, member_id, Source::Ibkr, result, |e| {
+        sync_error_message(e).and_then(|(code, _)| code)
+    })
+    .await
+}
+
+async fn run_import(
     state: &AppState,
     connection: &IbkrConnection,
     member_id: i64,

@@ -2,6 +2,10 @@
 
 use crate::db::AsDbHandle;
 use crate::db::DbHandle;
+use crate::sync::{
+    history::{self, Event},
+    member_sync::Source,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -9,8 +13,8 @@ use serde_json::Value;
 use super::error::{SyncFailure, WiseError};
 use super::store::{self, WiseConnection};
 use super::{
-    COLOR, EXTERNAL_ID_PREFIX, MAX_NAME_LEN, PROVIDER, SOURCE, STATUS_ERROR,
-    STATUS_REAUTH_REQUIRED, WiseJar, client, currency,
+    COLOR, EXTERNAL_ID_PREFIX, MAX_NAME_LEN, PROVIDER, STATUS_ERROR, STATUS_REAUTH_REQUIRED,
+    WiseJar, client, currency,
 };
 use crate::AppState;
 use crate::error::{AppError, AppResult};
@@ -19,7 +23,7 @@ use crate::ledger::bank_import::{clip, fits_ledger_amount};
 use crate::ledger::members;
 use crate::ledger::model::AccountType;
 use crate::ledger::prices::PriceNeeds;
-use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
+use crate::ledger::sidecar::SourceSyncResult;
 use crate::ledger::sync_values::{java_is_blank, java_trim};
 use crate::ledger::valuation::{self, SnapshotContext};
 
@@ -58,6 +62,8 @@ pub(super) async fn connect(
     tracing::info!("Wise token stored for member {member_id}");
     let responses = import_jars(state, &mut tx.as_handle(), &jars, member.id, now).await?;
     tx.commit().await?;
+    history::record(state, member_id, Source::Wise, None, Event::SignedIn).await;
+    history::record(state, member_id, Source::Wise, None, Event::Synced).await;
     Ok(responses)
 }
 
@@ -116,39 +122,28 @@ pub(super) async fn sync(state: &AppState, member_id: i64) -> AppResult<Vec<Valu
 
 /// Scheduler and Sync All entry point: reports failures instead of returning them.
 pub(super) async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncResult {
-    let connection = match store::find_by_member(&state.db, member_id).await {
-        Ok(Some(connection)) => connection,
-        Ok(None) => return result(SyncStatus::SkippedNotConnected, "No connection"),
-        Err(error) => {
-            tracing::error!(
-                "Wise auto-sync hit an unexpected error for member {member_id}: {error}"
-            );
-            return result(SyncStatus::Failed, "Unexpected sync error");
-        }
-    };
-    match sync_with_connection(state, &connection, member_id).await {
-        Ok(_) => result(SyncStatus::Synced, ""),
-        Err(failure) => {
-            tracing::warn!(
-                "Wise scheduled sync failed for member {member_id} (code={})",
-                failure.code.unwrap_or("null")
-            );
-            SourceSyncResult::from_sync_exception(SOURCE, failure.code, Some(&failure.message))
-        }
-    }
-}
-
-fn result(status: SyncStatus, message: &str) -> SourceSyncResult {
-    SourceSyncResult {
-        source: SOURCE.to_owned(),
-        status,
-        message: message.to_owned(),
-    }
+    crate::sync::member_sync::sync_stored(
+        Source::Wise,
+        store::find_by_member(&state.db, member_id).await,
+        |stored| &stored.status,
+        |stored| async move { sync_with_connection(state, &stored, member_id).await },
+        |e| e.code,
+    )
+    .await
 }
 
 /// A failure stores REAUTH_REQUIRED when Wise refused the token, ERROR otherwise, outside the
 /// rolled-back import; anything but a SyncException becomes the generic retry message.
 async fn sync_with_connection(
+    state: &AppState,
+    connection: &WiseConnection,
+    member_id: i64,
+) -> Result<Vec<Value>, SyncFailure> {
+    let result = run_import(state, connection, member_id).await;
+    history::imported(state, member_id, Source::Wise, result, |e| e.code).await
+}
+
+async fn run_import(
     state: &AppState,
     connection: &WiseConnection,
     member_id: i64,
