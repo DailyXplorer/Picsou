@@ -1918,6 +1918,7 @@
         "upstreamFormatChanged": "La connexion n'a pas abouti. Vérifiez votre numéro de téléphone et réessayez.",
         "authAttemptExpired": "La tentative de connexion a expiré. Recommencez la connexion.",
         "sessionExpired": "Votre session Revolut a expiré. Veuillez vous reconnecter.",
+        "localSessionMissing": "Aucune session Revolut utilisable sur cet appareil. Reconnectez Revolut pour reprendre la synchronisation.",
         "serverError": "Impossible de joindre Revolut. Veuillez réessayer."
       },
       "selection": {
@@ -1934,6 +1935,8 @@
       "webview": {
         "hint": "Connectez-vous directement sur le portail officiel Revolut dans une fenêtre dédiée. Picsou ne voit jamais vos identifiants.",
         "connect": "Se connecter sur Revolut",
+        "rememberSession": "Conserver ma session Revolut sur cet appareil après la prochaine connexion",
+        "sessionSaved": "Session chiffrée enregistrée sur cet appareil",
         "reconnect": "Reconnecter Revolut",
         "waiting": "Connectez-vous dans la fenêtre Revolut qui vient de s’ouvrir…",
         "waitingHint": "Saisissez vos identifiants et approuvez la connexion sur votre téléphone directement sur le site Revolut. La fenêtre se fermera automatiquement une fois la connexion établie.",

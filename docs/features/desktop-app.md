@@ -1,6 +1,6 @@
 # Feature: Desktop app
 
-> Last updated: 2026-12-21
+> Last updated: 2026-12-22
 
 ## Opening the unsigned desktop app (macOS Gatekeeper & Windows SmartScreen)
 
@@ -194,10 +194,11 @@ no external database process, and no bundled PostgreSQL server.
   Hello bank!, this includes partial snapshots. A complete read with an
   unusable final cookie export can reuse the verified cookies. Only the
   initial WebView login may create a single-use marker without cookies.
-  Revolut keeps its cookies in memory. A successful refresh updates the
-  current session before harvesting accounts. A failed refresh stops the
-  read. A temporary outage leaves the session available for another sync.
-  Disconnecting or signing in again supersedes an in-flight response.
+  Revolut defaults to memory-only storage. Members can opt in to an
+  [encrypted session across restarts](revolut-sidecar.md#how-it-works)
+  during sign-in. The browser bridge hands the session to the backend once.
+  A verified rotation survives a later collection failure. Disconnecting or
+  signing in again supersedes an in-flight response.
 - **Remaining Chromium sidecars** (amundi, banque-populaire, bourse-direct, caisse-epargne, corum,
   fortuneo, lbp, tr): `fetch_runtime.py` bundles `runtime/python/` (python-build-standalone,
   SHA-256 checked, Tk/IDLE/pip/headers trimmed, `bin/python3` flattened) and `runtime/sidecars/`

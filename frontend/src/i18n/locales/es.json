@@ -2391,6 +2391,7 @@
         "upstreamFormatChanged": "El inicio de sesión no se completó. Comprueba tu número de teléfono e inténtalo de nuevo.",
         "authAttemptExpired": "El intento de inicio de sesión ha caducado. Vuelve a intentarlo.",
         "sessionExpired": "Tu sesión de Revolut ha caducado. Vuelve a conectarte.",
+        "localSessionMissing": "No hay ninguna sesión de Revolut disponible en este dispositivo. Vuelve a conectar Revolut para reanudar la sincronización.",
         "serverError": "No se pudo conectar con Revolut. Inténtalo de nuevo."
       },
       "selection": {
@@ -2407,6 +2408,8 @@
       "webview": {
         "hint": "Inicia sesión directamente en el portal oficial de Revolut en una ventana dedicada. Picsou nunca ve tus credenciales.",
         "connect": "Conectar con Revolut",
+        "rememberSession": "Conservar mi sesión de Revolut en este dispositivo tras el próximo inicio de sesión",
+        "sessionSaved": "Sesión cifrada guardada en este dispositivo",
         "reconnect": "Reconectar Revolut",
         "waiting": "Inicia sesión en la ventana de Revolut que se acaba de abrir…",
         "waitingHint": "Introduce tus credenciales y aprueba el inicio de sesión en tu teléfono directamente en el sitio de Revolut. La ventana se cerrará automáticamente al terminar.",

@@ -441,8 +441,10 @@ export const revolutApi = {
     api.delete('/revolut/session'),
 
   /** Picsou Desktop only: opens a native OS WebView directly on app.revolut.com. */
-  startWebview: () =>
-    api.post<RevolutWebviewStartResponse>('/revolut/webview/start').then(r => r.data),
+  startWebview: (rememberSession = false) =>
+    api.post<RevolutWebviewStartResponse>(rememberSession
+      ? '/revolut/webview/start?rememberSession=true'
+      : '/revolut/webview/start').then(r => r.data),
 
   getWebviewStatus: (processId: string) =>
     api

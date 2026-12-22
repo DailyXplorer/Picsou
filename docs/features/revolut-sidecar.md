@@ -1,6 +1,6 @@
 # Feature: Revolut Sidecar Connector
 
-> Last updated: 2026-12-21
+> Last updated: 2026-12-22
 > Status: ⚠️ Code shipped + unit-tested; live end-to-end coverage still depends on a real Revolut
 > approval session.
 
@@ -281,12 +281,28 @@ POST /api/revolut/sync/confirm {selectedExternalIds, remember, voluntary}
 ```
 Scheduled imports use `resync_reporting` after a confirmed import. Until then,
 `get_sync_status` treats the WebView marker as `NOT_CONNECTED`. Server installs
-require the remember opt-in. Desktop can reuse the WebView session without a
-password while the app holds it. Both send `allowLogin=false` and empty credential
+require the remember opt-in. Desktop can use the current WebView session or
+restore a saved one after a restart. Both send `allowLogin=false` and empty credential
 fields. A refusal requires another interactive login. The import checks the original
 session id, member, update time and preference inside the write transaction.
 A disconnect during a browser read discards the result. The job updates the
 sync time without decrypting or replacing any stored credentials.
+
+**Desktop restart.** To save a session, select **Keep my Revolut session on this device
+after the next sign-in**, then connect or reconnect. The checkbox starts unchecked.
+The Desktop tab confirms when the session is saved. An existing installation needs
+one new login because earlier versions stored only a connection marker.
+A successful sign-in with the box cleared removes the previous saved session.
+**Forget** deletes the connection and keeps imported accounts.
+
+The backend binds the choice to the pending login. It encrypts the WebView state
+with the installation key and includes the member ID and purpose in the sealed
+value. The browser UI only sees a boolean. The server login and passcode stay
+separate. Only the local Desktop bridge can receive a restored session.
+On a later sync, the bridge checks it with the bank before reading accounts.
+A verified rotation can survive a failed read without advancing the last import.
+A conditional write prevents late replies from replacing a newer login or
+undoing a disconnect. A saved session cannot extend a bank's sign-in deadline.
 
 Quick sync and Add account keep the remember choice from the start of the operation. A discovery
 that finishes in the first response still proceeds to confirmation. On the Revolut
@@ -426,8 +442,8 @@ to current accounts. That route does not provide the direct connector's pockets.
 - **On Picsou Desktop, `connected` means a session row exists.** `GET /api/revolut/status` counts
   already imported wallets as connected in server mode only. On Desktop (`webviewLoginSupported`)
   the WebView login is the only way in, so after **Forget** the tab must return to the connect
-  card even though the wallets stay; an expired WebView session after a restart reports
-  `SESSION_EXPIRED` and the tab asks to reconnect in the user's language.
+  card even though the wallets stay. A missing local session reports
+  `LOCAL_SESSION_MISSING`. The tab distinguishes that from a rejected session.
 - **6-digit passcode auto-submits** — do not click "Continuer" after typing it (that hung `auto_login`).
 - **One Firefox per profile — serialize per member.** A persistent Camoufox profile can be opened by
   only ONE Firefox process at a time. Two `/sync` calls for the same member (double-click, or the

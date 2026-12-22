@@ -186,13 +186,13 @@ export function useRevolutWebview({ onStart, onSyncing, onError }: RevolutWebvie
     // eslint-disable-next-line react-hooks/exhaustive-deps -- onSyncing / onError are caller closures invoked once on terminal transition
   }, [processId, webviewState, queryClient, t])
 
-  async function startWebview() {
+  async function startWebview(rememberSession = false) {
     if (startingRef.current) return
     startingRef.current = true
     onStart?.()
     setWebviewState('STARTING')
     try {
-      const result = await revolutApi.startWebview()
+      const result = await revolutApi.startWebview(rememberSession)
       if (!result.processId) {
         setWebviewState('IDLE')
         void queryClient.invalidateQueries({ queryKey: syncKeys.revolut() })

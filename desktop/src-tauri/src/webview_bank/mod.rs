@@ -170,7 +170,7 @@ fn build_router(state: Arc<BridgeState>) -> axum::Router {
         )
         .route("/revolut/sync", post(revolut_sync))
         .route("/revolut/progress/{member_id}", get(revolut_progress))
-        .route("/revolut/accounts", post(revolut_accounts))
+        .route("/revolut/accounts", post(revolut_sync))
         .route(
             "/revolut/session/{member_id}",
             delete(revolut_delete_session),
@@ -623,6 +623,7 @@ async fn amex_accounts(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct RevolutStartRequest {
+    remember_session: bool,
     member_id: String,
 }
 
@@ -646,7 +647,7 @@ async fn revolut_webview_start(
     };
     match state
         .revolut
-        .start_login(state.app.clone(), &req.member_id)
+        .start_login(state.app.clone(), &req.member_id, req.remember_session)
         .await
     {
         Ok(reply) => (StatusCode::OK, Json(reply)).into_response(),
@@ -683,6 +684,7 @@ async fn revolut_webview_cancel(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RevolutSyncRequest {
+    session_state: Option<String>,
     #[serde(default)]
     member_id: String,
 }
@@ -695,21 +697,11 @@ async fn revolut_sync(
     if !sidecar_key_valid(&headers, &state.api_key) {
         return unauthorized_response();
     }
-    match state.revolut.sync_member(&body.member_id).await {
-        Ok(reply) => (StatusCode::OK, Json(reply)).into_response(),
-        Err(err) => revolut_error_response(err),
-    }
-}
-
-async fn revolut_accounts(
-    State(state): State<Arc<BridgeState>>,
-    headers: HeaderMap,
-    Json(body): Json<RevolutSyncRequest>,
-) -> Response {
-    if !sidecar_key_valid(&headers, &state.api_key) {
-        return unauthorized_response();
-    }
-    match state.revolut.sync_member(&body.member_id).await {
+    match state
+        .revolut
+        .read(&body.member_id, body.session_state.as_deref())
+        .await
+    {
         Ok(reply) => (StatusCode::OK, Json(reply)).into_response(),
         Err(err) => revolut_error_response(err),
     }

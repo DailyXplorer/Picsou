@@ -3,11 +3,12 @@
 //! to import and confirms. The scheduler's unattended resync imports everything at once.
 
 mod adapter;
+mod desktop;
 pub mod progress;
 mod sync;
 
 use axum::Json as AxumJson;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -150,14 +151,23 @@ async fn confirm_sync(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Opens an interactive OS WebView login on Picsou Desktop (never handles credentials).
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct WebviewOptions {
+    remember_session: bool,
+}
+
+/// Bind consent to this login, independently of server-side password storage.
 async fn webview_start(
     State(state): State<AppState>,
     auth: Auth,
     ip: ClientIp,
+    Query(options): Query<WebviewOptions>,
 ) -> AppResult<Response> {
     consume(&state, &policies::REVOLUT_WEBVIEW, &ip, RATE_LIMITED)?;
-    Ok(no_store(sync::start_webview(&state, auth.member_id).await?))
+    Ok(no_store(
+        sync::start_webview(&state, auth.member_id, options.remember_session).await?,
+    ))
 }
 
 async fn webview_status(

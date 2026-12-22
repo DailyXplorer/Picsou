@@ -48,6 +48,7 @@ pub fn webview_supported(state: &AppState) -> bool {
 #[derive(Debug, Clone)]
 struct PendingWebview {
     member_id: i64,
+    remember_session: bool,
     deadline: DateTime<Utc>,
     generation: u64,
 }
@@ -173,11 +174,12 @@ struct BridgeWebviewStart {
     status: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct BridgeWebviewStatus {
     status: Option<String>,
     error_code: Option<String>,
+    session_state: Option<String>,
 }
 
 fn require_webview(state: &AppState) -> AppResult<()> {
@@ -207,11 +209,13 @@ pub struct StatusResponse {
     pub last_synced_at: Option<DateTime<Utc>>,
     /// Present and `true` only on Picsou Desktop where native OS WebView login is available.
     pub webview_login_supported: Option<bool>,
+    pub session_saved: Option<bool>,
 }
 
 #[derive(Debug, crate::db::DbFromRow)]
-struct SessionRow {
-    id: i64,
+pub(super) struct SessionRow {
+    pub(super) id: i64,
+    pub(super) webview_session_enc: Option<String>,
     credentials_enc: Option<String>,
     remember_credentials: bool,
     updated_at: DateTime<Utc>,
@@ -223,7 +227,7 @@ async fn find_session<'e>(
     member_id: i64,
 ) -> sqlx::Result<Option<SessionRow>> {
     crate::db::query_as(
-        "SELECT id, credentials_enc, remember_credentials, updated_at, last_synced_at FROM revolut_session \
+        "SELECT id, credentials_enc, remember_credentials, updated_at, last_synced_at, webview_session_enc FROM revolut_session \
          WHERE member_id = $1 ORDER BY id LIMIT 1",
     )
     .bind(member_id)
@@ -235,6 +239,7 @@ async fn find_session<'e>(
 /// message.
 fn friendly(code: &str) -> &str {
     match code {
+        "LOCAL_SESSION_MISSING" => "No usable Revolut session on this device. Reconnect Revolut.",
         "SESSION_EXPIRED" => {
             "Your Revolut session has expired. Please reconnect with your phone number and passcode."
         }
@@ -275,7 +280,7 @@ async fn quick_sync(
         .await?
         .ok_or_else(no_login)?;
     if webview_supported(state) {
-        return adapter::sync(state, member_id, Access::Profile).await;
+        return adapter::sync(state, member_id, Access::Desktop(&initial)).await;
     }
     if !initial.remember_credentials || initial.credentials_enc.is_none() {
         return Err(no_login().into());
@@ -849,13 +854,21 @@ async fn ensure_session_row(
     state: &AppState,
     conn: &mut DbHandle<'_>,
     member_id: i64,
+    webview_session: Option<&str>,
 ) -> AppResult<()> {
     let now = state.clock.now();
+    let encrypted = webview_session
+        .map(|s| super::desktop::seal(state, member_id, s))
+        .transpose()?;
     match find_session(&mut *conn, member_id).await? {
         Some(session) => {
-            crate::db::query("UPDATE revolut_session SET updated_at = $2 WHERE id = $1")
+            // A new sign-in replaces the previous grant, including when the
+            // member unchecks the box or no reusable session was available.
+            crate::db::query("UPDATE revolut_session SET updated_at = $2, webview_session_enc = $3 WHERE id = $1 AND member_id = $4")
                 .bind(session.id)
                 .bind(now)
+                .bind(&encrypted)
+                .bind(member_id)
                 .execute(&mut *conn)
                 .await?;
         }
@@ -865,10 +878,11 @@ async fn ensure_session_row(
             }
             crate::db::query(
                 "INSERT INTO revolut_session (member_id, credentials_enc, remember_credentials, \
-                 last_synced_at, created_at, updated_at) VALUES ($1, NULL, FALSE, NULL, $2, $2)",
+                 last_synced_at, created_at, updated_at, webview_session_enc) VALUES ($1, NULL, FALSE, NULL, $2, $2, $3)",
             )
             .bind(member_id)
             .bind(now)
+            .bind(&encrypted)
             .execute(&mut *conn)
             .await?;
         }
@@ -886,7 +900,11 @@ fn map_bridge_call_error(err: CallError) -> AppError {
     }
 }
 
-pub async fn start_webview(state: &AppState, member_id: i64) -> AppResult<WebviewStartResponse> {
+pub async fn start_webview(
+    state: &AppState,
+    member_id: i64,
+    remember_session: bool,
+) -> AppResult<WebviewStartResponse> {
     require_webview(state)?;
     let logins = webview_logins(state);
     let generation = logins.generation(member_id);
@@ -895,7 +913,9 @@ pub async fn start_webview(state: &AppState, member_id: i64) -> AppResult<Webvie
         .send(
             Method::POST,
             "/webview/start",
-            Some(&json!({ "memberId": member_id.to_string() })),
+            Some(
+                &json!({ "memberId": member_id.to_string(), "rememberSession": remember_session }),
+            ),
             WEBVIEW_TIMEOUT,
         )
         .await
@@ -927,6 +947,7 @@ pub async fn start_webview(state: &AppState, member_id: i64) -> AppResult<Webvie
                     process_id.clone(),
                     PendingWebview {
                         member_id,
+                        remember_session,
                         deadline: now + chrono::Duration::seconds(WEBVIEW_ATTEMPT_SECONDS),
                         generation,
                     },
@@ -1023,7 +1044,11 @@ pub async fn poll_webview_status(
                     false
                 } else {
                     let mut tx = state.db.begin().await?;
-                    ensure_session_row(state, &mut tx.as_handle(), member_id).await?;
+                    let session = bridge
+                        .session_state
+                        .as_deref()
+                        .filter(|_| current.remember_session);
+                    ensure_session_row(state, &mut tx.as_handle(), member_id, session).await?;
                     tx.commit().await?;
                     true
                 }
@@ -1103,6 +1128,11 @@ pub async fn get_status(state: &AppState, member_id: i64) -> AppResult<StatusRes
     Ok(StatusResponse {
         connected: session.is_some() || has_wallets,
         remembered: session.as_ref().is_some_and(|s| s.remember_credentials),
+        session_saved: is_desktop.then(|| {
+            session
+                .as_ref()
+                .is_some_and(|s| s.webview_session_enc.is_some())
+        }),
         last_synced_at: session.and_then(|s| s.last_synced_at),
         webview_login_supported: is_desktop.then_some(true),
     })
@@ -1188,7 +1218,12 @@ async fn unattended_sync(
     member_id: i64,
     session: &SessionRow,
 ) -> Result<(), JobError> {
-    let harvested = match adapter::sync(state, member_id, Access::Profile).await {
+    let access = if webview_supported(state) {
+        Access::Desktop(session)
+    } else {
+        Access::Profile
+    };
+    let harvested = match adapter::sync(state, member_id, access).await {
         Ok(harvested) => harvested,
         Err(JobError::Sync(mut error)) => {
             error.message = friendly(&error.message).to_owned();
