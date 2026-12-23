@@ -10,5 +10,5 @@ mod deferred_cards;
 mod resync;
 mod savings;
 mod statement_cards;
-mod support;
+pub mod support;
 mod tracked;

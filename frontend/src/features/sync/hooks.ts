@@ -20,7 +20,7 @@ import {
   yomoniApi,
   louveApi,
 } from './api'
-import { ACCOUNT_VIEWS, syncKeys } from './keys'
+import { ACCOUNT_VIEWS, sourceStatusKey, syncKeys } from './keys'
 import { sidecarProviders } from './providers'
 import type {
   PanelProviderId,
@@ -86,6 +86,43 @@ export function useManualSyncPlan(open: boolean) {
     retry: false,
     staleTime: 300_000,
   })
+}
+
+/**
+ * The server's run over every connection, whoever started it: "Sync all", the daily job or an MCP
+ * client. Each bank's status refreshes when its step ends, the accounts when the round does.
+ */
+export function useSyncRound() {
+  const client = useQueryClient()
+  const { data: round } = useQuery({
+    queryKey: syncKeys.round(),
+    queryFn: bankSyncApi.round,
+    retry: false,
+    // The daily job may have started a round since the dialog last looked.
+    staleTime: 0,
+    refetchInterval: query => query.state.data?.running ? 1_500 : false,
+  })
+  const previous = useRef(round)
+  useEffect(() => {
+    const before = previous.current
+    previous.current = round
+    // What had ended when the dialog opened is already in the statuses it loaded.
+    if (!before?.running) return
+    before.steps.forEach((step, i) => {
+      if (!step.outcome && round?.steps[i]?.outcome) {
+        void client.invalidateQueries({ queryKey: sourceStatusKey(step.source) })
+      }
+    })
+    if (!round?.running) {
+      for (const queryKey of [syncKeys.all, ...ACCOUNT_VIEWS]) void client.invalidateQueries({ queryKey })
+    }
+  }, [client, round])
+  const start = useInvalidatingMutation({
+    mutationFn: bankSyncApi.startRound,
+    writesTo: syncKeys.round(),
+    invalidates: started => started?.running ? [] : [syncKeys.all, ...ACCOUNT_VIEWS],
+  })
+  return { round, start }
 }
 
 export function useBankSyncStatus() {
@@ -453,7 +490,7 @@ export function useDisconnectLouve() {
 }
 
 // ---------------------------------------------------------------------------
-// Revolut (on-demand phone+passcode sync)
+// Revolut (discovery of the harvest left by the member's interactive login)
 // ---------------------------------------------------------------------------
 
 export function useRevolutStatus() {
@@ -476,7 +513,7 @@ export function useSyncProgress(provider: 'revolut', enabled: boolean) {
 
 export function useStartRevolutSync() {
   return useInvalidatingMutation({
-    mutationFn: (body: { phoneNumber?: string; passcode?: string }) => revolutApi.startSync(body),
+    mutationFn: () => revolutApi.startSync(),
     writesTo: ['sync', 'revolut', 'progress'],
   })
 }
@@ -485,13 +522,11 @@ export function useConfirmRevolutSync() {
   return useInvalidatingMutation({
     mutationFn: ({
       selectedExternalIds,
-      remember,
       voluntary,
     }: {
       selectedExternalIds: string[]
-      remember: boolean
       voluntary: boolean
-    }) => revolutApi.confirmSync(selectedExternalIds, remember, voluntary),
+    }) => revolutApi.confirmSync(selectedExternalIds, voluntary),
     invalidates: [syncKeys.revolut(), ...ACCOUNT_VIEWS],
   })
 }

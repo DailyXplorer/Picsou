@@ -37,6 +37,7 @@ import {
 import {
   useBankSyncStatus,
   useManualSyncPlan,
+  useSyncRound,
   useProviderStatus,
   useProviderSync,
   useCryptoExchangeStatuses,
@@ -183,8 +184,8 @@ const ProviderIcon: Record<SyncConnection['providerType'], React.ComponentType<{
 
 /**
  * The Sync-page tab a row's button opens instead of syncing in place, or undefined when the
- * row syncs inline. Single source of truth for both the row button (`handleSync`) and the
- * batch filter (`isBatchSyncable`) so the two cannot disagree about who navigates:
+ * row syncs inline. Single source of truth for both the row button (`handleSync`) and what
+ * "Sync all" can do without the member (`isBatchSyncable`), so the two cannot disagree:
  * - Finary is a manual two-phase import;
  * - an expired session re-authenticates through its own tab's form;
  * - Revolut when not ready (`!isRevolutReady`) needs its own tab to log in.
@@ -216,6 +217,8 @@ function statusBadge(
       // Trade Republic and Revolut sign in on demand: no session is their resting state.
       if (isTr) return { variant: 'neutral', label: t('sync.tr.noSession') }
       if (isRevolut) return { variant: 'neutral', label: t('sync.revolut.notConnected') }
+      return { variant: 'warning', label: t('sync.all.sessionExpired') }
+    case 'SIGN_IN':
       return { variant: 'warning', label: t('sync.all.sessionExpired') }
     case 'EXPIRED':
     case 'NO_ACCOUNTS':
@@ -295,8 +298,8 @@ function storedRow(
   }
 }
 
-// Keep one mutation observer per bank. Sharing one observer across a batch would
-// only run the last mutate call's callbacks, leaving the other rows spinning.
+// Keep one mutation observer per bank. A shared one would only run the last mutate call's
+// callbacks, leaving the other rows spinning.
 function useSidecarRow(
   id: SidecarProviderId,
   name: string,
@@ -334,7 +337,7 @@ interface SyncAllModalProps {
 
 /**
  * Every provider connection with its status, synced in place from one dialog. A row that needs its
- * own form (Finary, an expired session, Revolut without remembered credentials) opens its Sync
+ * own form (Finary, an expired session, Revolut without an open Desktop session) opens its Sync
  * tab instead, and a row spins while its server-side job is queued or running.
  */
 export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAllModalProps) {
@@ -348,6 +351,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
 
   // Queries
   const plan = useManualSyncPlan(open)
+  const { round, start: startRound } = useSyncRound()
   const { data: banks, isLoading: banksLoading } = useBankSyncStatus()
   const { data: exchanges, isLoading: exchangesLoading } = useCryptoExchangeStatuses()
   const { data: wallets, isLoading: walletsLoading } = useCryptoWallets()
@@ -371,9 +375,9 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     || trStatus?.lastSyncCompletedAt != null
   const hasTrAccount = (accounts?.some(a => a.provider === 'Trade Republic') ?? false) || hasTrSession
   // Same "keep visible across soft-delete" rule as TR — see comment above.
-  // Remembered credentials play the role expiresAt played for TR: they mean
-  // a Revolut connection exists even if every synced account was soft-deleted.
-  const hasRevolutSession = revolutStatus?.connected === true || revolutStatus?.remembered === true
+  // The session row plays the role expiresAt played for TR: it means a Revolut connection
+  // exists even if every synced account was soft-deleted.
+  const hasRevolutSession = revolutStatus?.connected === true
   const hasRevolutAccount = (accounts?.some(a => a.provider === 'Revolut') ?? false) || hasRevolutSession
   const revolutReady = isRevolutReady(revolutStatus)
 
@@ -463,6 +467,8 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     // A sidecar or Trade Republic sync answers QUEUED at once and keeps running server-side: keep
     // the status hooks mounted until it ends so they refresh the account views when it completes.
     || sessionProviders.some(p => p.running)
+    || startRound.isPending
+    || round?.running === true
     || isJobRunning(trStatus?.syncStatus)
 
   useEffect(() => {
@@ -574,7 +580,8 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
       id: REVOLUT_CONNECTION_ID,
       providerType: 'revolut',
       name: 'Revolut',
-      status: revolutReady ? 'active' : 'SESSION_EXPIRED',
+      status: !revolutReady ? 'SESSION_EXPIRED' : revolutStatus?.expired ? 'SIGN_IN' : 'active',
+      needsReauth: revolutStatus?.expired === true,
       lastSyncedAt: revolutAccount?.lastSyncedAt ?? revolutStatus?.lastSyncedAt ?? null,
     })
   }
@@ -588,6 +595,17 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     })
   }
 
+  const stepsOf = (type: SyncConnection['providerType']) =>
+    round?.steps.filter(step => step.source === sourceId(type)) ?? []
+  // These three keep no failure that their row could read: only the round knows of it.
+  for (const connection of connections) {
+    if (!round || !['exchange', 'wallet', 'revolut'].includes(connection.providerType)) continue
+    const readSince = connection.lastSyncedAt !== null
+      && Date.parse(connection.lastSyncedAt) >= Date.parse(round.startedAt)
+    if (readSince || !['active', 'CONNECTED'].includes(connection.status)) continue
+    if (stepsOf(connection.providerType).some(step => step.outcome === 'FAILED')) connection.status = 'FAILED'
+  }
+
   const clearRowErrorById = useCallback((id: string) => {
     setRowErrors(prev => {
       if (!(id in prev)) return prev
@@ -599,8 +617,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
 
   /**
    * Fires the in-place sync of one row. Never navigates and never closes the modal: callers
-   * must have routed rows that own a surface (`ownTab`) beforehand, which is why the batch
-   * path calls this directly instead of going through `handleSync`.
+   * must have routed rows that own a surface (`ownTab`) beforehand.
    */
   const syncInPlace = useCallback((connection: SyncConnection) => {
     setSyncingIds(prev => new Set(prev).add(connection.id))
@@ -692,11 +709,11 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
         syncLouveMutation.mutate(undefined, rowCallbacks(formatGeneric))
         break
       case 'revolut':
-        // Remembered credentials: a blank body makes the backend fall back to them. The spinner
-        // stays on until the discover → confirm effect below finishes or fails.
+        // Reads the session the member opened on this device. The spinner stays on until the
+        // discover → confirm effect below finishes or fails.
         clearRowError()
         prevRevolutRunningRef.current = undefined
-        startRevolutMutation.mutate({}, {
+        startRevolutMutation.mutate(undefined, {
           onSuccess: () => {
             // The hook caches the start response before this callback. Arm the transition
             // explicitly so a discovery that already finished is handled on the next effect.
@@ -735,9 +752,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
   ])
 
   // Revolut discovery job finished: surface its error, or confirm everything
-  // it found. Keep `remember` true only when credentials are already remembered (server mode),
-  // so a desktop WebView session stays `remember_credentials = FALSE` just like RevolutTab's
-  // quick sync. voluntary=false keeps accounts the user deleted from coming back.
+  // it found. voluntary=false keeps accounts the user deleted from coming back.
   useEffect(() => {
     const running = revolutProgress.data?.running
     if (revolutPolling && prevRevolutRunningRef.current === true && running === false) {
@@ -757,7 +772,6 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
         confirmRevolutMutation.mutate(
           {
             selectedExternalIds: data.discovered.map(d => d.externalId),
-            remember: revolutStatus?.remembered === true,
             voluntary: false,
           },
           {
@@ -806,30 +820,31 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     syncInPlace(connection)
   }, [trStatus?.isActive, revolutReady, syncInPlace, navigate, onOpenChange])
 
-  // "Sync all" only fires what a single click can actually complete in place: every row that
-  // owns a surface (`ownTab`) is excluded, as is TR without a session (inline auth). Those rows
-  // keep their own button. The batch calls `syncInPlace` directly, so it can never navigate.
+  // The rows "Sync all" can refresh without the member. The others keep their own button and never
+  // spin: a row that owns a surface (`ownTab`) or TR without a session (inline auth).
   const isBatchSyncable = useCallback((c: SyncConnection) =>
     !c.retryStatus && !ownTab(c, revolutReady) &&
     !(c.providerType === 'bank' && c.needsReauth) &&
     !(c.providerType === 'tr' && !trStatus?.isActive)
   , [trStatus?.isActive, revolutReady])
 
-  // Rust decides which sources participate and in what order. Keep distinct
-  // consents for the same provider. A missing plan leaves individual actions available.
+  // Rust decides which sources take part, in what order and under which rules, and runs them as
+  // the daily job does. A missing plan leaves individual actions available.
   const batch = (plan.isError ? [] : plan.data ?? []).flatMap(step =>
     connections.filter(c => sourceId(c.providerType) === step.source && isBatchSyncable(c)))
   const handleSyncAll = () => {
-    for (const connection of batch) {
-      if (!syncingIds.has(connection.id) && !connection.running) syncInPlace(connection)
-    }
+    setRowErrors({})
+    startRound.mutate()
   }
+  const isRowSyncing = (c: SyncConnection) => syncingIds.has(c.id) || c.running === true
+    || (round?.running === true && isBatchSyncable(c) && stepsOf(c.providerType).some(step => !step.outcome))
 
   // With only Finary rows and expired sessions in the list there is nothing for "Sync all" to
   // do, and an enabled button that quietly does nothing reads as a broken one.
   const hasBatchSyncable = batch.length > 0
 
-  const isSyncAll = hasBatchSyncable && batch.every(c => syncingIds.has(c.id) || c.running === true)
+  const isSyncAll = startRound.isPending || round?.running === true
+    || (hasBatchSyncable && batch.every(isRowSyncing))
 
   // --- TR inline auth ---
   // Error-state semantics (see docs/features/trade-republic.md): an initiate
@@ -998,13 +1013,16 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
           </ul>
         ) : connections.length === 0 ? (
           <Text color="secondary">{t('sync.all.noConnections')}</Text>
-        ) : (
-          // One list with dividers, as in the dialogs that list accounts: a card per connection
-          // boxed every row and pushed the action of a short row to the far side of a long one.
+        ) : (<>
+          {startRound.isError && (
+            <Banner status="error" title={formatApiError(startRound.error, t, 'common.errors.serverError')} role="alert" />
+          )}
+          {/* One list with dividers, as in the dialogs that list accounts: a card per connection
+              boxed every row and pushed the action of a short row to the far side of a long one. */}
           <ul className="flex flex-col">
             {connections.map(connection => {
               const ProviderGlyph = ProviderIcon[connection.providerType]
-              const isSyncing = syncingIds.has(connection.id) || connection.running === true
+              const isSyncing = isRowSyncing(connection)
               const rowError = rowErrors[connection.id]
               const failureCode = connection.failureCode
               const isTr = connection.providerType === 'tr'
@@ -1236,7 +1254,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
               )
             })}
           </ul>
-        )}
+        </>)}
       </DialogLayout>
     </Dialog>
   )

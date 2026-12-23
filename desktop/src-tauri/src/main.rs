@@ -341,7 +341,9 @@ fn main() {
             enable_banking::open_enable_banking_auth,
             update::get_desktop_update_status,
             update::check_desktop_update,
-            update::install_desktop_update
+            update::install_desktop_update,
+            update::get_desktop_nightly,
+            update::set_desktop_nightly
         ])
         .on_page_load(|webview, payload| {
             if webview.label() == "main" && payload.event() == PageLoadEvent::Finished {
@@ -634,6 +636,8 @@ mod tests {
             "get_desktop_update_status",
             "check_desktop_update",
             "install_desktop_update",
+            "get_desktop_nightly",
+            "set_desktop_nightly",
             "plugin:event|listen",
             "plugin:event|unlisten",
         ];

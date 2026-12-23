@@ -3564,3 +3564,36 @@ async fn broker_sync_reports_an_unreadable_bricks_session_as_needing_reauth() {
         .unwrap_or_else(|| panic!("missing bricks line in:\n{status}"));
     assert!(line.contains("NEEDS_REAUTH"), "{line}");
 }
+
+#[tokio::test]
+async fn sync_status_asks_a_remote_browser_revolut_member_to_sign_in_again() {
+    for (desktop, asks) in [("false", true), ("true", false)] {
+        let app = TestApp::builder()
+            .with_admin()
+            .env("MCP_PROTOCOL", "STREAMABLE")
+            .env("REVOLUT_AUTH_URL", "http://127.0.0.1:9")
+            .env("PICSOU_DESKTOP", desktop)
+            .spawn()
+            .await;
+        let (uid, mid) = app.create_member("revolut-rita", "pass12345678").await;
+        picsou::db::query(
+            "INSERT INTO revolut_session (member_id, last_synced_at, created_at, updated_at) \
+             VALUES ($1, now(), now(), now())",
+        )
+        .bind(mid)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+        let key = app.create_access_key(uid, &["sync:read"]).await;
+        let (mcp, _) = StreamableClient::connect(&app, &key, "2025-11-25").await;
+
+        let status = mcp.call_tool_ok(2, "get_sync_status", json!({})).await;
+        let line = status
+            .lines()
+            .find(|line| line.starts_with("revolut:"))
+            .unwrap_or_else(|| panic!("missing revolut line in:\n{status}"));
+        assert!(line.contains("CONNECTED"), "desktop={desktop}: {line}");
+        let sign_in = line.contains("sign in from the Sync page to refresh");
+        assert_eq!(sign_in, asks, "desktop={desktop}: {line}");
+    }
+}

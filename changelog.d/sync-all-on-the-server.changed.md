@@ -1,0 +1,1 @@
+- **"Sync all" runs like the daily sync.** Both now follow the same steps on the server, so closing the window no longer matters and a slow Revolut read does not hold the other banks back. It never starts a Revolut login: use Revolut's own button for that.

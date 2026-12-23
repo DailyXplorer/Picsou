@@ -11,12 +11,12 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use futures::FutureExt;
-use futures::future::{BoxFuture, WeakShared};
-
-use crate::sync::member_sync::Source;
+use futures::future::{BoxFuture, Shared, WeakShared};
 
 /// Source, member, and the bank behind a provider that serves several (0 otherwise).
 type Key = (&'static str, i64, i64);
+
+pub(crate) type Flight<T> = Shared<BoxFuture<'static, T>>;
 
 #[derive(Default)]
 pub struct Flights(Mutex<HashMap<Key, Box<dyn Any + Send>>>);
@@ -27,31 +27,28 @@ impl Flights {
     ///
     /// The sync belongs to everyone waiting for it: a closed window stops it only when nobody else
     /// does.
-    pub(crate) async fn join<T: Clone + Send + Sync + 'static>(
+    pub(crate) fn join<T: Clone + Send + Sync + 'static>(
         &self,
-        source: Source,
+        source: &'static str,
         member: i64,
         slot: i64,
         sync: impl Future<Output = T> + Send + 'static,
-    ) -> T {
-        let key = (source.id(), member, slot);
-        let flight = {
-            let mut flights = self.flights();
-            let running = flights
-                .get(&key)
-                .and_then(|flight| flight.downcast_ref::<WeakShared<BoxFuture<'static, T>>>())
-                .and_then(WeakShared::upgrade)
-                // One that ended answered those who were waiting. A later request wants news.
-                .filter(|flight| flight.peek().is_none());
-            running.unwrap_or_else(|| {
-                let flight = sync.boxed().shared();
-                if let Some(weak) = flight.downgrade() {
-                    flights.insert(key, Box::new(weak));
-                }
-                flight
-            })
-        };
-        flight.await
+    ) -> Flight<T> {
+        let mut flights = self.flights();
+        let key = (source, member, slot);
+        let running = flights
+            .get(&key)
+            .and_then(|flight| flight.downcast_ref::<WeakShared<BoxFuture<'static, T>>>())
+            .and_then(WeakShared::upgrade)
+            // One that ended answered those who were waiting. A later request wants news.
+            .filter(|flight| flight.peek().is_none());
+        running.unwrap_or_else(|| {
+            let flight = sync.boxed().shared();
+            if let Some(weak) = flight.downgrade() {
+                flights.insert(key, Box::new(weak));
+            }
+            flight
+        })
     }
 
     /// The member signed in again: a sync still running with the previous access answers those
@@ -74,6 +71,8 @@ mod tests {
 
     use super::*;
 
+    const WISE: &str = crate::sync::wise::SOURCE;
+
     /// A sync that counts its start, waits for the signal and answers with its number.
     fn sync(
         started: &Arc<AtomicUsize>,
@@ -90,8 +89,8 @@ mod tests {
     #[tokio::test]
     async fn a_second_request_shares_the_running_sync_and_a_later_one_starts_anew() {
         let (flights, started, go) = (Flights::default(), Arc::default(), Arc::default());
-        let first = flights.join(Source::Wise, 1, 0, sync(&started, &go));
-        let second = flights.join(Source::Wise, 1, 0, sync(&started, &go));
+        let first = flights.join(WISE, 1, 0, sync(&started, &go));
+        let second = flights.join(WISE, 1, 0, sync(&started, &go));
         tokio::pin!(first, second);
         assert!(futures::poll!(first.as_mut()).is_pending());
         assert!(futures::poll!(second.as_mut()).is_pending());
@@ -99,24 +98,24 @@ mod tests {
         assert_eq!((first.await, second.await), (1, 1));
 
         go.notify_one();
-        let later = flights.join(Source::Wise, 1, 0, sync(&started, &go));
+        let later = flights.join(WISE, 1, 0, sync(&started, &go));
         assert_eq!(later.await, 2);
     }
 
     #[tokio::test]
     async fn other_members_banks_and_a_new_sign_in_do_not_wait() {
         let (flights, started, go) = (Flights::default(), Arc::default(), Arc::default());
-        let first = flights.join(Source::Wise, 1, 0, sync(&started, &go));
+        let first = flights.join(WISE, 1, 0, sync(&started, &go));
         tokio::pin!(first);
         assert!(futures::poll!(first.as_mut()).is_pending());
         for (member, slot) in [(2, 0), (1, 7)] {
-            let other = flights.join(Source::Wise, member, slot, sync(&started, &go));
+            let other = flights.join(WISE, member, slot, sync(&started, &go));
             tokio::pin!(other);
             assert!(futures::poll!(other.as_mut()).is_pending());
         }
         assert_eq!(started.load(Ordering::SeqCst), 3);
-        flights.release(Source::Wise.id(), 1, 0);
-        let renewed = flights.join(Source::Wise, 1, 0, sync(&started, &go));
+        flights.release(WISE, 1, 0);
+        let renewed = flights.join(WISE, 1, 0, sync(&started, &go));
         tokio::pin!(renewed);
         assert!(futures::poll!(renewed.as_mut()).is_pending());
         assert_eq!(started.load(Ordering::SeqCst), 4);
@@ -125,8 +124,8 @@ mod tests {
     #[tokio::test]
     async fn a_closed_window_leaves_the_sync_to_those_still_waiting() {
         let (flights, started, go) = (Flights::default(), Arc::default(), Arc::default());
-        let mut closed = Box::pin(flights.join(Source::Wise, 1, 0, sync(&started, &go)));
-        let waiting = flights.join(Source::Wise, 1, 0, sync(&started, &go));
+        let mut closed = Box::pin(flights.join(WISE, 1, 0, sync(&started, &go)));
+        let waiting = flights.join(WISE, 1, 0, sync(&started, &go));
         tokio::pin!(waiting);
         assert!(futures::poll!(closed.as_mut()).is_pending());
         assert!(futures::poll!(waiting.as_mut()).is_pending());

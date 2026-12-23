@@ -1,6 +1,6 @@
 # Feature: Scheduler catch-up after a missed slot
 
-> Last updated: 2026-12-14
+> Last updated: 2026-12-23
 
 ## Context
 
@@ -26,6 +26,11 @@ order:
    `daily-bank-sync`, that is the earliest of the configured times.
 3. If that slot is already past, run the job and store the time it finished as its last run, even
    when it failed. A last run in the future (clock set back) is reset to now.
+
+A computer with no network keeps the bank sync due: the next tick looks again, and the sync runs
+once within a minute of the network coming back. Nothing counts against the daily limit
+meanwhile. Picsou only asks the system whether it has a route to the internet (`has_route` in
+`backend-rs/src/jobs/mod.rs`), which sends no packet. The other jobs do not wait.
 
 ### Direct bank connectors
 
@@ -70,7 +75,8 @@ can then try again. A persistent database outage can still prevent that write.
 - **A failing job is still recorded.** The scheduler waits for its next slot.
 - **A job already running is skipped, not queued**, so a long startup sync and the first tick
   cannot run the bank sync twice.
-- **A wake without network still consumes a slot.** An [eligible snapshot read](bank-sync.md#recovering-a-snapshot-after-a-brief-outage)
+- **A network that is up but not working still consumes a slot**, such as a hotel sign-in page or a
+  bank outage. An [eligible snapshot read](bank-sync.md#recovering-a-snapshot-after-a-brief-outage)
   gets one more attempt after five seconds within the running import. If it
   fails again, the next automatic attempt waits for the next configured slot.
   Other sources and the daily counter are unaffected by the second read.

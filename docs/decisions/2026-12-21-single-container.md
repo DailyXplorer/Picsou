@@ -42,9 +42,10 @@ Rust connectors and consent flows unchanged.
 Chromium and Camoufox use different Playwright drivers. The image keeps
 Camoufox in its own Python environment. Each Camoufox worker has a separate
 Xvfb process with X11 authorization. The private authority file lives in
-the worker's mode-0700 home. Display numbers stay outside the AMEX range.
-AMEX uses its existing Firefox policies, a private Xvnc socket and an
-authorized X display for each login. A lost Xvfb stops the corresponding
+the worker's mode-0700 home. Display numbers stay outside the range of the
+remote logins. AMEX and Revolut use Mozilla's Firefox, a private Xvnc socket
+and an authorized X display for each login. One Firefox installation reads one
+policy file, so it allows the sites of both banks and keeps every other limit. A lost Xvfb stops the corresponding
 worker so Docker can restart the group.
 
 Revolut retains UID 999 and its profile path. AMEX has a separate profile
@@ -55,8 +56,9 @@ Separate containers remain the default for the interactive Firefox flows.
 
 The isolated alpha launcher selects a set of engines from the final bank
 selection. Each engine image can host the supervisor and every adapter.
-The host is AMEX when selected, then Camoufox, then Chromium. This keeps
-Mozilla's system packages and AMEX policies in their original image. The
+The host is the AMEX image when AMEX or Revolut is selected, then Camoufox,
+then Chromium. This keeps Mozilla's system packages and policies in their
+original image. The
 Camoufox host also has the libraries for Chromium.
 
 When a second engine is needed, Compose mounts only its browser and Python

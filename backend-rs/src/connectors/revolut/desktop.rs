@@ -25,7 +25,7 @@ pub(super) fn seal(state: &AppState, member_id: i64, data: &str) -> AppResult<St
 
 pub(super) fn restore(state: &AppState, member_id: i64, encrypted: &str) -> JobResult<String> {
     let url = url::Url::parse(state.connectors.base_url("revolut-auth")).ok();
-    if !super::sync::webview_supported(state)
+    if !super::sync::is_desktop(state)
         || url.as_ref().and_then(url::Url::host_str) != Some("127.0.0.1")
     {
         return Err(AppError::internal("Expected a local Revolut WebView bridge").into());

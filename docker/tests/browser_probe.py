@@ -69,9 +69,9 @@ def check_workers(selected):
         conn = HTTPConnection("browser", int(port), timeout=3)
         conn.request("GET", "/health")
         base = "chromium"
-        if bank in ("revolut", "bricks", "premiere-brique", "bnp"):
+        if bank in ("bricks", "premiere-brique", "bnp"):
             base = "camoufox"
-        elif bank == "amex":
+        elif bank in ("amex", "revolut"):
             base = "python"
         assert json.load(conn.getresponse())["base"] == f"sidecar-{base}"
         conn.request("GET", "/openapi.json")
@@ -81,7 +81,7 @@ def check_workers(selected):
         headers = {"X-Picsou-Sidecar-Key": os.environ["APP_SIDECAR_API_KEY"]}
         conn.request("GET", "/openapi.json", headers=headers)
         spec = json.load(conn.getresponse())
-        route = {"amex": "/remote/start", "revolut": "/sync"}.get(bank, "/initiate")
+        route = "/remote/start" if base == "python" else "/initiate"
         assert route in spec["paths"]
         if bank in ("banque-populaire", "caisse-epargne"):
             fields = spec["components"]["schemas"]["InitiateRequest"]["properties"]

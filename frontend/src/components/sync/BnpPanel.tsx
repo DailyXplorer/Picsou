@@ -533,6 +533,9 @@ export function BnpPanel({ onConnected }: BnpPanelProps = {}) {
         activeLabel={t("sync.bnp.sessionActive")}
         attention={offerSignIn ? { label: t("sync.connectionStatus.FAILED"), severity: "error" } : undefined}
         scope={t("sync.bnp.scope")}
+        // Real accounts were read at BNP Paribas only. The status does not name the brand of an open
+        // session, so the note stays with the sign-in form.
+        unverified={showForm && brand === "hellobank"}
       >
         {isSyncing && (
           <ConnectorNote>{syncStatus === "QUEUED" ? t("sync.bnp.queued") : t("sync.bnp.syncing")}</ConnectorNote>

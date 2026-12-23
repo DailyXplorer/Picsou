@@ -169,7 +169,7 @@ async fn sync_with_connection(
         .await
     };
     let flights = &state.sync.flights;
-    flights.join(Source::Ibkr, member_id, 0, import).await
+    flights.join(Source::Ibkr.id(), member_id, 0, import).await
 }
 
 async fn run_import(

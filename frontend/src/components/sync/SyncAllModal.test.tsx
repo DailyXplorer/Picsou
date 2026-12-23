@@ -59,6 +59,8 @@ function mockStatusEndpoints(exchanges: unknown[] = [], sidecars?: Map<string, u
           'revolut', 'enable-banking', 'trade-republic', ...Object.values(SIDECAR_PROVIDER_TO_CONNECTOR_ID),
           'ibkr', 'wise', 'yomoni', 'simplefin', 'louve', 'degiro', 'wallets', 'crypto-exchanges',
         ].map(source => ({ source, signInCodes: ['SESSION_EXPIRED', 'INVALID_SESSION_STATE'] })) })
+      case '/sync/all':
+        return Promise.resolve({ data: round })
       case '/sync/status':
         return Promise.resolve({ data: banksFixture })
       case '/crypto/exchange/status':
@@ -115,6 +117,20 @@ function mockStatusEndpoints(exchanges: unknown[] = [], sidecars?: Map<string, u
   })
 }
 
+/** The server's run over every connection, as the last poll answers it. */
+type Round = { running: boolean, startedAt: string, steps: { source: string, outcome?: string }[] }
+let round: Round | null = null
+const runningRound = (...sources: string[]): Round =>
+  ({ running: true, startedAt: '2026-09-01T08:00:00Z', steps: sources.map(source => ({ source })) })
+/** "Sync all" starts a round on the server; every other POST answers `other`. */
+function acceptRound(started: Round, other?: unknown) {
+  apiPost.mockImplementation((url: string) => {
+    if (url !== '/sync/all') return Promise.resolve({ data: other })
+    round = started
+    return Promise.resolve({ data: started })
+  })
+}
+
 /** Overridden per test to drive the session-provider rows. */
 let banksFixture: unknown[] = []
 let amundiStatus: Record<string, unknown>
@@ -126,8 +142,13 @@ let accountsFixture: unknown[]
 let revolutStatus: Record<string, unknown>
 let revolutProgress: Record<string, unknown>
 
-const REVOLUT_NOT_REMEMBERED = { connected: false, remembered: false, lastSyncedAt: null }
-const REVOLUT_REMEMBERED = { connected: false, remembered: true, lastSyncedAt: '2026-08-10T08:00:00Z' }
+const REVOLUT_DISCONNECTED = { connected: false, lastSyncedAt: null }
+const REVOLUT_DESKTOP_CONNECTED = {
+  connected: true, lastSyncedAt: '2026-08-10T08:00:00Z', webviewLoginSupported: true,
+}
+const REVOLUT_REMOTE_CONNECTED = {
+  connected: true, lastSyncedAt: '2026-08-10T08:00:00Z', webviewLoginSupported: true, remoteLogin: true,
+}
 const REVOLUT_RUNNING = {
   running: true, phase: 'LOGIN', elapsedSeconds: 1, remainingSeconds: null,
   accountsFound: null, done: false, error: null, errorCode: null, discovered: [],
@@ -235,6 +256,7 @@ const SCPI_ACCOUNT = {
 
 /** Resets the per-test fixtures to "only Trade Republic exists". */
 function resetFixtures() {
+  round = null
   banksFixture = []
   amundiStatus = AMUNDI_INACTIVE
   simplefinStatus = SIMPLEFIN_DISCONNECTED
@@ -252,7 +274,7 @@ function resetFixtures() {
   lbpStatus = { ...AMUNDI_INACTIVE, unsupported: [], unsupportedCount: 0, savedIdentifier: null }
   trStatus = TR_NO_SESSION
   accountsFixture = [TR_ACCOUNT]
-  revolutStatus = REVOLUT_NOT_REMEMBERED
+  revolutStatus = REVOLUT_DISCONNECTED
   revolutProgress = REVOLUT_DONE
 }
 
@@ -751,16 +773,16 @@ describe('SyncAllModal session providers', () => {
     const failed = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'FAILED', webviewLoginSupported: true,
       lastSyncError: 'UPSTREAM_UNAVAILABLE' }
     mockStatusEndpoints([], new Map([['/bnp/status', failed]]))
-    apiPost.mockResolvedValue({ data: { ...failed, syncStatus: 'QUEUED' } })
+    acceptRound(runningRound('bnp'))
     renderModal()
     await screen.findByText('BNP Paribas / Hello bank!')
     fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/bnp/sync'))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
     expect(apiPost).toHaveBeenCalledTimes(1)
     expect(navigate).not.toHaveBeenCalled()
   })
 
-  it('uses the server plan for order, inclusion and sign-in policy', async () => {
+  it('leaves the order and the rules of a batch to the server, in one request', async () => {
     const active = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
     const plan = [
       { source: 'bnp', signInCodes: [] },
@@ -771,15 +793,42 @@ describe('SyncAllModal session providers', () => {
       ['/sync/plan', plan], ['/amundi/status', active], ['/bnp/status', active], ['/lbp/status', active],
       ['/cic/status', { ...active, syncStatus: 'FAILED', lastSyncError: 'INVALID_CREDENTIALS' }],
     ]))
-    apiPost.mockResolvedValue({ data: active })
+    acceptRound(runningRound('bnp', 'amundi', 'cic'))
     renderModal()
-    await screen.findByText('BNP Paribas / Hello bank!')
-    await screen.findByText('Amundi')
-    await screen.findByText('La Banque Postale')
+    const rowOf = async (name: string) => within((await screen.findByText(name)).closest('li') as HTMLElement)
+    const [bnp, cic, lbp] = [await rowOf('BNP Paribas / Hello bank!'), await rowOf('CIC / Crédit Mutuel (livrets)'),
+      await rowOf('La Banque Postale')]
     fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(2))
-    expect(apiPost.mock.calls.map(([url]) => url)).toEqual(['/bnp/sync', '/amundi/sync'])
+    await waitFor(() => expect(bnp.getByRole('button')).toHaveAttribute('aria-busy', 'true'))
+    expect(apiPost.mock.calls).toEqual([['/sync/all']])
+    // The plan says CIC needs its member, so its button stays free; La Banque Postale is not in it.
+    expect(cic.getByRole('button', { name: 'sync.all.reconnect' })).not.toHaveAttribute('aria-disabled')
+    expect(lbp.getByRole('button')).not.toHaveAttribute('aria-disabled')
     expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('marks only the wallet a round could not read', async () => {
+    const wallet = (id: number, label: string, lastSyncedAt: string) =>
+      ({ id, chain: 'BITCOIN', address: 'bc1qexample0000000000', label, lastSyncedAt })
+    mockStatusEndpoints([], new Map<string, unknown>([['/crypto/wallet', [
+      wallet(1, 'Old wallet', '2026-08-31T08:00:00Z'), wallet(2, 'Fresh wallet', '2026-09-01T08:00:05Z'),
+    ]]]))
+    round = { ...runningRound(), running: false, steps: [{ source: 'wallets', outcome: 'FAILED' }] }
+    renderModal()
+    const row = async (name: string) => within((await screen.findByText(name)).closest('li') as HTMLElement)
+    expect(await (await row('Old wallet')).findByText('sync.connectionStatus.FAILED')).toBeInTheDocument()
+    expect((await row('Fresh wallet')).queryByText('sync.connectionStatus.FAILED')).not.toBeInTheDocument()
+  })
+
+  it('says why a batch did not start and leaves the button free', async () => {
+    amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
+    apiPost.mockRejectedValue({ response: { status: 429, data: { detail: 'Too many syncs.' } } })
+    renderModal()
+    await screen.findByText('Amundi')
+    const button = screen.getByRole('button', { name: /sync\.all\.syncAll/ })
+    fireEvent.click(button)
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(button).not.toHaveAttribute('aria-disabled')
   })
 
   it('rejects duplicate plan entries and can reload the plan without contacting a bank', async () => {
@@ -795,19 +844,32 @@ describe('SyncAllModal session providers', () => {
     expect(apiPost).not.toHaveBeenCalled()
   })
 
-  it('syncs each registered sidecar once and releases every row after a batch', async () => {
+  it('frees each row as the server ends its step, then refreshes the accounts', async () => {
     const ids = Object.values(SIDECAR_PROVIDER_TO_CONNECTOR_ID)
     const active = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
     mockStatusEndpoints([], new Map(ids.map(id => [`/${id}/status`, active])))
-    apiPost.mockResolvedValue({ data: active })
+    const started = runningRound(...ids)
+    acceptRound(started)
     renderModal()
 
     const rows = () => screen.getAllByRole('button', { name: 'sync.all.syncOne' })
+    const busy = () => rows().filter(button => button.getAttribute('aria-busy') === 'true').length
+    const calls = (path: string) => apiGet.mock.calls.filter(([url]) => url === path).length
     await waitFor(() => expect(rows()).toHaveLength(ids.length))
     fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(ids.length))
-    for (const id of ids) expect(apiPost).toHaveBeenCalledWith(`/${id}/sync`)
-    await waitFor(() => rows().forEach(button => expect(button).not.toHaveAttribute('aria-disabled')))
+    await waitFor(() => expect(busy()).toBe(ids.length))
+
+    const [ended, waiting] = [`/${ids[0]}/status`, `/${ids[1]}/status`]
+    const before = [calls(ended), calls(waiting), calls('/accounts')]
+    round = { ...started, steps: started.steps.map((step, i) => i === 0 ? { ...step, outcome: 'SYNCED' } : step) }
+    await waitFor(() => expect(busy()).toBe(ids.length - 1), { timeout: 4_000 })
+    await waitFor(() => expect(calls(ended)).toBe(before[0] + 1))
+    expect([calls(waiting), calls('/accounts')]).toEqual(before.slice(1))
+
+    round = { ...started, running: false, steps: started.steps.map(step => ({ ...step, outcome: 'SYNCED' })) }
+    await waitFor(() => expect(busy()).toBe(0), { timeout: 4_000 })
+    await waitFor(() => expect(calls('/accounts')).toBe(before[2] + 1))
+    expect(apiPost.mock.calls).toEqual([['/sync/all']])
     expect(navigate).not.toHaveBeenCalled()
   })
 
@@ -1086,11 +1148,11 @@ describe('SyncAllModal session providers', () => {
     expect(screen.queryByText('Banque Populaire')).not.toBeInTheDocument()
   })
 
-  /** The backend refuses a dead CE session (`SESSION_EXPIRED`), so the batch must skip the row. */
+  /** The server skips a dead CE session, so its row keeps a free button to sign in again. */
   it("leaves an expired Caisse d'Epargne row out of \"Sync all\"", async () => {
     amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'IDLE' }
     accountsFixture = [AMUNDI_ACCOUNT, CAISSE_EPARGNE_ACCOUNT]
-    apiPost.mockResolvedValue({ data: amundiStatus })
+    acceptRound(runningRound('amundi', 'caisse-epargne'))
     const onOpenChange = vi.fn()
     renderModal(onOpenChange)
 
@@ -1099,8 +1161,9 @@ describe('SyncAllModal session providers', () => {
     await waitFor(() => expect(button).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(button)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    expect(apiPost).not.toHaveBeenCalledWith('/caisse-epargne/sync')
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    const row = within(screen.getByText("Caisse d'Epargne").closest('li') as HTMLElement)
+    expect(row.getByRole('button')).not.toHaveAttribute('aria-disabled')
     expect(navigate).not.toHaveBeenCalled()
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
   })
@@ -1119,16 +1182,16 @@ describe('SyncAllModal session providers', () => {
   it('includes a live Crédit Mutuel / CIC Épargne Salariale session in "Sync all"', async () => {
     cmesStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
     amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
-    apiPost.mockResolvedValue({ data: cmesStatus })
+    acceptRound(runningRound('cmes', 'amundi'))
     renderModal()
 
-    await screen.findByText('Crédit Mutuel / CIC Épargne Salariale')
+    const row = within((await screen.findByText('Crédit Mutuel / CIC Épargne Salariale')).closest('li') as HTMLElement)
     await screen.findByText('Amundi')
     const syncAll = screen.getByRole('button', { name: /sync\.all\.syncAll/ })
     await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(syncAll)
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/cmes/sync'))
-    expect(apiPost).toHaveBeenCalledWith('/amundi/sync')
+    await waitFor(() => expect(row.getByRole('button')).toHaveAttribute('aria-busy', 'true'))
+    expect(apiPost.mock.calls).toEqual([['/sync/all']])
   })
 
   /** A first sync that expired before importing anything leaves a session but no account. */
@@ -1354,9 +1417,9 @@ describe('SyncAllModal exchange sync', () => {
 })
 
 /**
- * #207: "Sync all" used to reach Revolut's navigate('/sync?tab=revolut') for a remembered
+ * #207: "Sync all" used to reach Revolut's navigate('/sync?tab=revolut') for a stored
  * session, closing the modal mid-batch. Revolut now syncs in place; only its own row button
- * (without remembered credentials) opens the tab.
+ * (without an active Desktop session) opens the tab.
  */
 describe('SyncAllModal Revolut and "Sync all"', () => {
   beforeEach(() => {
@@ -1370,6 +1433,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     accountsFixture = [TR_ACCOUNT, AMUNDI_ACCOUNT, REVOLUT_ACCOUNT]
     mockStatusEndpoints()
     apiPost.mockImplementation((url: string) => {
+      if (url === '/sync/all') return Promise.resolve({ data: round = runningRound('revolut', 'amundi') })
       if (url === '/revolut/sync') return Promise.resolve({ data: REVOLUT_RUNNING })
       if (url === '/revolut/sync/confirm') return Promise.resolve({ data: undefined })
       return Promise.resolve({ data: amundiStatus })
@@ -1384,32 +1448,48 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     fireEvent.click(button)
   }
 
-  it('never navigates nor closes the modal when Revolut has a remembered session', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
+  it('never navigates nor closes the modal when Revolut has a connected Desktop session', async () => {
+    revolutStatus = REVOLUT_DESKTOP_CONNECTED
     const onOpenChange = vi.fn()
 
     await clickSyncAll(onOpenChange)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync', {}))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    // A batch reads the saved session on the server. Only the row's own button discovers accounts.
+    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync')
     expect(navigate).not.toHaveBeenCalled()
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
   })
 
-  it('never navigates nor closes the modal when Revolut has no remembered session', async () => {
-    revolutStatus = REVOLUT_NOT_REMEMBERED
+  it('opens the Revolut tab to sign in again on the desktop app', async () => {
+    revolutStatus = { ...REVOLUT_DESKTOP_CONNECTED, expired: true }
+    amundiStatus = AMUNDI_INACTIVE
+    accountsFixture = [REVOLUT_ACCOUNT]
+    renderModal()
+
+    const row = within((await screen.findByText('Revolut')).closest('li') as HTMLElement)
+    expect(await row.findByText('sync.all.sessionExpired')).toBeInTheDocument()
+    // Nothing else to refresh: a batch would do nothing.
+    expect(screen.getByRole('button', { name: /sync\.all\.syncAll/ })).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(row.getByRole('button', { name: 'sync.all.openRevolut' }))
+    expect(navigate).toHaveBeenCalledWith('/sync?tab=revolut')
+    expect(apiPost).not.toHaveBeenCalled()
+  })
+
+  it('never navigates nor closes the modal when Revolut has no session', async () => {
+    revolutStatus = REVOLUT_DISCONNECTED
     const onOpenChange = vi.fn()
 
     await clickSyncAll(onOpenChange)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync', expect.anything())
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync')
     expect(navigate).not.toHaveBeenCalled()
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
   })
 
-  it('still opens the Revolut tab from the row button when there is no remembered session', async () => {
-    revolutStatus = REVOLUT_NOT_REMEMBERED
+  it('still opens the Revolut tab from the row button when there is no session', async () => {
+    revolutStatus = REVOLUT_DISCONNECTED
     const onOpenChange = vi.fn()
     renderModal(onOpenChange)
 
@@ -1418,23 +1498,35 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=revolut'))
     expect(onOpenChange).toHaveBeenCalledWith(false)
-    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync', expect.anything())
+    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync')
   })
 
-  it('syncs a remembered Revolut session in place: discover then auto-confirm everything', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
+  it('sends a connected remote-browser Revolut row to its tab and never reads it from here', async () => {
+    revolutStatus = REVOLUT_REMOTE_CONNECTED
+    const onOpenChange = vi.fn()
+
+    await clickSyncAll(onOpenChange)
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync')
+
+    const row = (await screen.findByText('Revolut')).closest('li') as HTMLElement
+    fireEvent.click(within(row).getByRole('button', { name: 'sync.all.openRevolut' }))
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=revolut'))
+    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync')
+  })
+
+  it('syncs a connected Desktop Revolut session in place: discover then auto-confirm everything', async () => {
+    revolutStatus = REVOLUT_DESKTOP_CONNECTED
     const onOpenChange = vi.fn()
     renderModal(onOpenChange)
 
     const row = (await screen.findByText('Revolut')).closest('li') as HTMLElement
     fireEvent.click(within(row).getByRole('button', { name: 'sync.all.syncOne' }))
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync', {}))
-    // The poll reports the finished job; remember=true so the stored credentials survive the
-    // confirm, voluntary=false so accounts the user deleted stay deleted.
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync'))
+    // The poll reports the finished job; voluntary=false so accounts the user deleted stay deleted.
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync/confirm', {
       selectedExternalIds: ['acc-1', 'acc-2'],
-      remember: true,
       voluntary: false,
     }))
     expect(navigate).not.toHaveBeenCalled()
@@ -1442,7 +1534,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
   })
 
   it('confirms accounts when discovery finishes before the start request returns', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
+    revolutStatus = REVOLUT_DESKTOP_CONNECTED
     const immediateSuccess = { ...REVOLUT_DONE }
     apiPost.mockImplementation((url: string) => {
       if (url === '/revolut/sync') return Promise.resolve({ data: immediateSuccess })
@@ -1456,13 +1548,12 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
 
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync/confirm', {
       selectedExternalIds: ['acc-1', 'acc-2'],
-      remember: true,
       voluntary: false,
     }))
   })
 
   it('notifies onActiveSyncChange while Revolut discovery runs and still confirms after the dialog closes', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
+    revolutStatus = REVOLUT_DESKTOP_CONNECTED
     const onActiveSyncChange = vi.fn()
     let finishDiscovery!: () => void
     const defaultGet = apiGet.getMockImplementation()!
@@ -1482,13 +1573,13 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     finishDiscovery()
 
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync/confirm', {
-      selectedExternalIds: ['acc-1', 'acc-2'], remember: true, voluntary: false,
+      selectedExternalIds: ['acc-1', 'acc-2'], voluntary: false,
     }))
     await waitFor(() => expect(onActiveSyncChange).toHaveBeenLastCalledWith(false))
   })
 
   it('shows an immediate discovery error without confirming accounts', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
+    revolutStatus = REVOLUT_DESKTOP_CONNECTED
     apiPost.mockImplementation((url: string) => {
       if (url === '/revolut/sync') {
         return Promise.resolve({ data: { ...REVOLUT_DONE, error: 'REVOLUT_LOGIN_FAILED', discovered: [] } })
@@ -1508,7 +1599,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
   })
 
   it('clears the spinner and refreshes Revolut status when starting discovery fails', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
+    revolutStatus = REVOLUT_DESKTOP_CONNECTED
     apiPost.mockImplementation((url: string) => {
       if (url === '/revolut/sync') return Promise.reject(new Error('offline'))
       return Promise.resolve({ data: amundiStatus })
@@ -1525,7 +1616,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
   })
 
   it('finishes an immediate discovery with no accounts without confirming', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
+    revolutStatus = REVOLUT_DESKTOP_CONNECTED
     apiPost.mockImplementation((url: string) => {
       if (url === '/revolut/sync') {
         return Promise.resolve({ data: { ...REVOLUT_DONE, discovered: [] } })
@@ -1544,7 +1635,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
   })
 
   it('shows a translated captcha message on the Revolut row, never the approval countdown', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
+    revolutStatus = REVOLUT_DESKTOP_CONNECTED
     revolutProgress = {
       ...REVOLUT_DONE, phase: 'LOGGING_IN', discovered: [],
       error: 'English sentence', errorCode: 'HUMAN_VERIFICATION_REQUIRED',
@@ -1561,7 +1652,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
   })
 
   it('shows the discovery error on the Revolut row and skips the confirm', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
+    revolutStatus = REVOLUT_DESKTOP_CONNECTED
     revolutProgress = { ...REVOLUT_DONE, error: 'REVOLUT_LOGIN_FAILED', discovered: [] }
     renderModal()
 
@@ -1573,10 +1664,9 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     expect(navigate).not.toHaveBeenCalled()
   })
 
-  it('treats a connected Desktop WebView Revolut session as ready and syncs it with "Sync all"', async () => {
+  it('treats a connected Desktop WebView Revolut session as ready and syncs it in place', async () => {
     revolutStatus = {
       connected: true,
-      remembered: false,
       lastSyncedAt: '2026-11-21T12:00:00Z',
       webviewLoginSupported: true,
     }
@@ -1589,15 +1679,11 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     expect(within(row).getByRole('button', { name: 'sync.all.syncOne' })).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: 'sync.all.whyManual' })).toBeNull()
 
-    const syncAll = screen.getByRole('button', { name: /sync\.all\.syncAll/ })
-    await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
-    fireEvent.click(syncAll)
+    fireEvent.click(within(row).getByRole('button', { name: 'sync.all.syncOne' }))
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync', {}))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync'))
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync/confirm', {
       selectedExternalIds: ['acc-1', 'acc-2'],
-      remember: false,
       voluntary: false,
     }))
     expect(navigate).not.toHaveBeenCalled()
@@ -1607,7 +1693,6 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
   it('shows Revolut as not connected without credentials tooltip on Desktop after Forget', async () => {
     revolutStatus = {
       connected: false,
-      remembered: false,
       lastSyncedAt: null,
       webviewLoginSupported: true,
     }
@@ -1623,26 +1708,16 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(syncAll)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync', expect.anything())
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync')
 
     fireEvent.click(within(row).getByRole('button', { name: 'sync.all.openRevolut' }))
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=revolut'))
     expect(onOpenChange).toHaveBeenCalledWith(false)
   })
 
-  it('keeps server-mode Revolut badge and tooltip semantics for remembered and unremembered sessions', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
-    renderModal()
-
-    const rememberedRow = (await screen.findByText('Revolut')).closest('li') as HTMLElement
-    expect(within(rememberedRow).queryByText('sync.revolut.notConnected')).not.toBeInTheDocument()
-    expect(within(rememberedRow).getByRole('button', { name: 'sync.all.syncOne' })).toBeInTheDocument()
-    expect(within(rememberedRow).queryByRole('button', { name: 'sync.all.whyManual' })).toBeNull()
-  })
-
-  it('keeps server-mode Revolut not ready with credentials tooltip even when connected is true without webviewLoginSupported', async () => {
-    revolutStatus = { connected: true, remembered: false, lastSyncedAt: '2026-08-10T08:00:00Z' }
+  it('keeps server-mode Revolut not ready with the manual tooltip even when connected is true without webviewLoginSupported', async () => {
+    revolutStatus = { connected: true, lastSyncedAt: '2026-08-10T08:00:00Z' }
     const onOpenChange = vi.fn()
     renderModal(onOpenChange)
 
@@ -1654,8 +1729,8 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(syncAll)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync', expect.anything())
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync')
 
     fireEvent.click(within(row).getByRole('button', { name: 'sync.all.openRevolut' }))
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=revolut'))
@@ -1701,15 +1776,17 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
       { ...NO_ACCOUNTS_BANK, status: 'EXPIRED', errorCode: null },
       { ...NO_ACCOUNTS_BANK, id: 12, institutionName: 'Bank B', status: 'LINKED', errorCode: null },
     ]
-    apiPost.mockResolvedValue({ data: [] })
+    acceptRound(runningRound('enable-banking', 'enable-banking'))
     renderModal()
     const row = within((await screen.findByText('Test Bank')).closest('li') as HTMLElement)
     expect(row.getByText('sync.connectionStatus.EXPIRED')).toBeInTheDocument()
     expect(row.getAllByRole('button')).toHaveLength(1)
     expect(row.getByRole('button', { name: 'sync.banks.reconnect' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/12/retry'))
-    expect(apiPost).not.toHaveBeenCalledWith('/sync/11/retry')
+    const other = within(screen.getByText('Bank B').closest('li') as HTMLElement)
+    await waitFor(() => expect(other.getByRole('button')).toHaveAttribute('aria-busy', 'true'))
+    expect(row.getByRole('button')).not.toHaveAttribute('aria-disabled')
+    expect(apiPost.mock.calls).toEqual([['/sync/all']])
   })
 
   it('renders NO_ACCOUNTS with Reconnect only and excludes it from "Sync all"', async () => {
@@ -1731,7 +1808,7 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
   it('skips a NO_ACCOUNTS bank row during "Sync all" while syncing active rows', async () => {
     banksFixture = [NO_ACCOUNTS_BANK]
     amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'IDLE' }
-    apiPost.mockResolvedValue({ data: amundiStatus })
+    acceptRound(runningRound('enable-banking', 'enable-banking', 'amundi'))
     renderModal()
 
     await screen.findByText('Test Bank')
@@ -1740,8 +1817,9 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
     await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(syncAll)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    expect(apiPost).not.toHaveBeenCalledWith('/sync/11/retry')
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    const row = within(screen.getByText('Test Bank').closest('li') as HTMLElement)
+    expect(row.getByRole('button', { name: 'sync.banks.reconnect' })).not.toHaveAttribute('aria-disabled')
   })
 
   it('switches to reconnect when the provider revokes consent during a sync', async () => {

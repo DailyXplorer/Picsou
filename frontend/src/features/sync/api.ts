@@ -130,12 +130,28 @@ const observedBank = z.object({
   connections: observedConnection.array(),
 })
 
+/** One run of the server over every connection. Null when there was none since Picsou started. */
+const syncRound = z.object({
+  running: z.boolean(),
+  startedAt: instant,
+  /** Enable Banking has two: its consents, then those that had failed before. */
+  steps: z.object({
+    source: z.string(),
+    /** Absent until the step ends. */
+    outcome: z.enum(['SYNCED', 'QUEUED', 'SKIPPED_NOT_CONNECTED', 'NEEDS_REAUTH', 'FAILED', 'SKIPPED']).optional(),
+  }).array(),
+}).nullable()
+
+export type SyncRound = z.infer<typeof syncRound>
 export type ObservedConnection = z.infer<typeof observedConnection>
 export type ObservedBank = z.infer<typeof observedBank>
 
 export const bankSyncApi = {
   plan: () => api.get<unknown>('/sync/plan', { skipGlobalErrorRedirect: true })
     .then(r => manualPlan.parse(r.data)),
+  round: () => api.get<unknown>('/sync/all', { skipGlobalErrorRedirect: true })
+    .then(r => syncRound.parse(r.data)),
+  startRound: () => api.post<unknown>('/sync/all').then(r => syncRound.parse(r.data)),
   history: () => api.get<unknown>('/sync/history', { skipGlobalErrorRedirect: true })
     .then(r => historyEntry.array().parse(r.data)),
   continuity: () => api.get<unknown>('/sync/continuity', { skipGlobalErrorRedirect: true })
@@ -495,23 +511,28 @@ export const revolutApi = {
   getSessionStatus: () =>
     api.get<RevolutSessionStatus>('/revolut/status').then(r => r.data),
 
-  startSync: (body: { phoneNumber?: string; passcode?: string }) =>
-    api.post<SyncProgress>('/revolut/sync', body).then(r => r.data),
+  startSync: () =>
+    api.post<SyncProgress>('/revolut/sync').then(r => r.data),
 
   getSyncProgress: () =>
     api.get<SyncProgress>('/revolut/sync/progress').then(r => r.data),
 
-  confirmSync: (selectedExternalIds: string[], remember: boolean, voluntary: boolean) =>
-    api.post<void>('/revolut/sync/confirm', { selectedExternalIds, remember, voluntary }).then(r => r.data),
+  confirmSync: (selectedExternalIds: string[], voluntary: boolean) =>
+    api.post<void>('/revolut/sync/confirm', { selectedExternalIds, voluntary }).then(r => r.data),
 
   clearSession: () =>
     api.delete('/revolut/session'),
 
-  /** Picsou Desktop only: opens a native OS WebView directly on app.revolut.com. */
-  startWebview: (rememberSession = false) =>
-    api.post<RevolutWebviewStartResponse>(rememberSession
-      ? '/revolut/webview/start?rememberSession=true'
-      : '/revolut/webview/start').then(r => r.data),
+  /**
+   * Opens the interactive login: the native OS WebView on Picsou Desktop, the sidecar's remote
+   * browser elsewhere (the viewport sizes its screen). `rememberSession` is the member's consent to
+   * keep the Desktop session after this sign-in.
+   */
+  startWebview: (viewport?: { width: number; height: number }, rememberSession = false) =>
+    api.post<RevolutWebviewStartResponse>(
+      rememberSession ? '/revolut/webview/start?rememberSession=true' : '/revolut/webview/start',
+      { viewport },
+    ).then(r => r.data),
 
   getWebviewStatus: (processId: string) =>
     api

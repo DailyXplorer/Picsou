@@ -1222,18 +1222,23 @@ interface SessionExpiry {
 }
 
 export interface RevolutSessionStatus {
-  /** Encrypted WebView session, independent of the server remember-credentials flag. */
+  /** Picsou Desktop only: whether the encrypted WebView session is saved on this device. */
   sessionSaved?: boolean
   connected: boolean
-  remembered: boolean
   lastSyncedAt: string | null
-  /** Present and true on Picsou Desktop where native OS WebView login is available. */
+  /** Present and true when an interactive login is available: the Desktop WebView or the remote browser. */
   webviewLoginSupported?: boolean
+  /** Present and true once Revolut ended the session: daily syncs wait for a new sign-in. */
+  expired?: boolean
+  /** True in Docker/server remote-browser mode: no quick sync, every sync is a new interactive login. */
+  remoteLogin?: boolean
 }
 
 export interface RevolutWebviewStartResponse {
   processId: string
   status: 'WAITING_LOGIN'
+  /** True when the login runs in a remote browser to show in the tab (Docker), absent on Desktop. */
+  remoteView?: boolean
 }
 
 export interface RevolutWebviewStatusResponse {

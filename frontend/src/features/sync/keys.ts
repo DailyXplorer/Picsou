@@ -3,6 +3,7 @@ import type { QueryKey } from '@tanstack/react-query'
 export const syncKeys = {
   all: ['sync'] as const,
   plan: () => [...syncKeys.all, 'plan'] as const,
+  round: () => [...syncKeys.all, 'round'] as const,
   history: () => [...syncKeys.all, 'history'] as const,
   continuity: () => [...syncKeys.all, 'continuity'] as const,
   banks: () => [...syncKeys.all, 'banks'] as const,
@@ -34,6 +35,17 @@ export const syncKeys = {
   exchanges: () => [...syncKeys.all, 'exchanges'] as const,
   wallets: () => [...syncKeys.all, 'wallets'] as const,
   finary: () => [...syncKeys.all, 'finary'] as const,
+}
+
+const STATUS_SEGMENTS: Partial<Record<string, string>> = {
+  'enable-banking': 'banks',
+  'trade-republic': 'tr',
+  'crypto-exchanges': 'exchanges',
+}
+
+/** The status behind a source of the server's plan; a source the app does not show has none to refresh. */
+export function sourceStatusKey(source: string): QueryKey {
+  return [...syncKeys.all, STATUS_SEGMENTS[source] ?? source]
 }
 
 /** Views fed by the accounts and transactions a sync imports. */

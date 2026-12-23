@@ -1346,6 +1346,21 @@ The plan excludes internal retries and Finary's interactive preview. It reads
 no account data and starts no imports. Manual requests keep their existing
 permission checks, rate limits and interactive confirmation steps.
 
+#### `POST /api/sync/all`
+
+Starts a round over every connection of the signed-in member and returns `202` with its
+progress, or joins the round already running: the daily job's, or one an MCP client started.
+The round runs on the server under the rules of the daily job, so it never signs in where a
+bank would ask the member to confirm. Five requests per 15 minutes and client address, then `429`.
+
+#### `GET /api/sync/all`
+
+Returns the current round, or the last one, or `null` when there was none since Picsou
+started: `running`, `startedAt` and one entry in `steps` per step of the plan, with its
+`source` and, once it ended, its `outcome` (`SYNCED`, `QUEUED`, `SKIPPED_NOT_CONNECTED`,
+`NEEDS_REAUTH`, `FAILED` or `SKIPPED`). `QUEUED` means that the bank's own job goes on.
+Enable Banking has two steps.
+
 #### `GET /api/sync/history`
 
 Returns the signed-in member's recent connector events (up to 30 per source), newest first.

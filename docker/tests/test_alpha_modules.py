@@ -60,13 +60,15 @@ def test_native_only_starts_with_an_empty_selection(launch, tmp_path):
 
 
 @pytest.mark.parametrize("selection,primary,mounted", [
-    ("bnp revolut", "camoufox", set()),
-    ("amex", "amex", set()),
+    ("bnp", "camoufox", set()),
+    ("amex revolut", "amex", set()),
+    ("bnp revolut", "amex", {"camoufox"}),
     ("tr lbp", "chromium", set()),
     ("tr bricks", "camoufox", {"chromium"}),
     ("amex premiere-brique", "amex", {"camoufox"}),
     ("amundi amex", "amex", {"chromium"}),
-    ("revolut tr amex", "amex", {"camoufox", "chromium"}),
+    ("revolut tr amex", "amex", {"chromium"}),
+    ("tr bnp amex", "amex", {"camoufox", "chromium"}),
 ])
 def test_only_selected_engines_load_once(launch, tmp_path, selection, primary, mounted):
     launch("add", *selection.split())

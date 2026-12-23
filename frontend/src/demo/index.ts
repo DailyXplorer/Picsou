@@ -1537,6 +1537,13 @@ let demoFailedConnectionShown = DEMO_EVERYTHING
 handlers.set(key('GET', '/sync/plan'), () =>
   [...BANK_CONNECTOR_IDS, 'ibkr', 'simplefin', 'wise', 'yomoni', 'louve', 'crypto-exchanges', 'wallets']
     .map(source => ({ source, signInCodes: ['SESSION_EXPIRED'] })))
+let demoRound: { running: boolean, startedAt: string, steps: { source: string, outcome: string }[] } | null = null
+handlers.set(key('GET', '/sync/all'), () => demoRound)
+handlers.set(key('POST', '/sync/all'), () => demoRound = {
+  running: false,
+  startedAt: new Date().toISOString(),
+  steps: ['enable-banking', 'crypto-exchanges', 'wallets'].map(source => ({ source, outcome: 'SYNCED' })),
+})
 let demoHistoryShown = DEMO_EVERYTHING
 handlers.set(key('GET', '/sync/history'), () => demoHistoryShown ? everything.syncHistory : [])
 handlers.set(key('GET', '/sync/continuity'), () => demoHistoryShown ? everything.syncContinuity : [])
@@ -2059,7 +2066,7 @@ const demoIdleSyncProgress = {
   errorCode: null,
   discovered: [],
 }
-handlers.set(key('GET', '/revolut/status'), () => ({ connected: false, remembered: false, lastSyncedAt: null }))
+handlers.set(key('GET', '/revolut/status'), () => ({ connected: false, lastSyncedAt: null }))
 handlers.set(key('GET', '/revolut/sync/progress'), () => demoIdleSyncProgress)
 handlers.set(key('POST', '/revolut/webview/start'), () => ({
   processId: 'demo',
@@ -2067,7 +2074,7 @@ handlers.set(key('POST', '/revolut/webview/start'), () => ({
 }))
 handlers.set(key('GET', '/revolut/webview/status/:processId'), () => ({
   status: 'SYNCING',
-  session: { connected: true, remembered: false, lastSyncedAt: null },
+  session: { connected: true, lastSyncedAt: null },
 }))
 handlers.set(key('POST', '/revolut/webview/cancel/:processId'), () => ({
   cancelled: true,

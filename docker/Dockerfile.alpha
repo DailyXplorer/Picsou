@@ -11,6 +11,14 @@ USER root
 RUN mkdir /app/amex && mv /app/*.py /app/amex/ \
     && rmdir /data/profiles && chown root:root /data \
     && python -m venv --without-pip /opt/fox
+# This Firefox also serves Revolut, and one installation reads one policy file: allow the sites of
+# both banks and nothing else. Each bank keeps its own UID, profiles and process.
+COPY services/revolut-auth/firefox-policies.json /tmp/revolut.json
+RUN python -c 'import json, pathlib; \
+    policy = pathlib.Path("/etc/firefox/policies/policies.json"); both = json.loads(policy.read_text()); \
+    revolut = json.loads(pathlib.Path("/tmp/revolut.json").read_text()); \
+    both["policies"]["WebsiteFilter"]["Exceptions"] += revolut["policies"]["WebsiteFilter"]["Exceptions"]; \
+    policy.write_text(json.dumps(both))' && rm /tmp/revolut.json
 
 FROM amex AS complete
 COPY --from=camoufox /opt/camoufox-cache /opt/camoufox-cache
@@ -53,7 +61,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
 
 COPY docker/firefox.env /app/
 COPY services/bnp-auth/main.py services/bnp-auth/bank.py services/bnp-auth/parsers.py /app/bnp/
-COPY services/revolut-auth/main.py services/revolut-auth/captcha.py /app/revolut/
+COPY services/revolut-auth/main.py services/revolut-auth/remote.py services/revolut-auth/session.py services/revolut-auth/harvest.py /app/revolut/
 COPY services/bricks-auth/main.py services/bricks-auth/portfolio_parser.py /app/bricks/
 COPY services/premiere-brique-auth/main.py services/premiere-brique-auth/export_parser.py services/premiere-brique-auth/xlsx.py /app/premiere-brique/
 COPY --chmod=0755 docker/private-display /opt/display/Xvfb

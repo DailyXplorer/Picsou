@@ -5,7 +5,7 @@ PICSOU_TEST_BNP_IMAGE, PICSOU_TEST_REVOLUT_IMAGE and PICSOU_ALPHA_TEST_IMAGE.
 Print one JSON record per trial. Never attach a real installation or account.
 Use --app-only to measure the native connectors without any optional banks.
 Use --compare-modules with PICSOU_CAMOUFOX_TEST_IMAGE to compare the
-complete image against the single module for BNP and Revolut.
+complete image against the single module for BNP and Bricks.
 """
 import argparse
 import json
@@ -124,7 +124,7 @@ if __name__ == "__main__":
     elif args.compare_modules:
         # Both services use exactly the same Compose topology and probes.
         # Neither dedicated bank image participates in this comparison.
-        banks = {"bnp": app, "revolut": app}
+        banks = {"bnp": app, "bricks": app}
         images = {"complete": os.environ["PICSOU_ALPHA_TEST_IMAGE"],
                   "camoufox": os.environ["PICSOU_CAMOUFOX_TEST_IMAGE"]}
         sizes = {key: image_size([app, tag]) for key, tag in images.items()}

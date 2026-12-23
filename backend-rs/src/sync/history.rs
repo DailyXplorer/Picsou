@@ -92,11 +92,7 @@ pub(crate) async fn record_at(
 ) {
     // The same typed registry drives scheduling and diagnostics. Retries
     // belong to the original connection and must not invent another bank.
-    let source = match source.into() {
-        Source::EnableBankingRetry => Source::EnableBanking,
-        source => source,
-    }
-    .id();
+    let source = source.into().connection().id();
     if matches!(event, Event::SignedIn) {
         state.sync.flights.release(source, member, slot);
     }

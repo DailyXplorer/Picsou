@@ -6,6 +6,7 @@
 //! - A job is due when the first cron slot after its last run is `<= now`.
 //! - Several missed slots still give one run; a restart right after a run gives none.
 //! - A job seen for the first time records `now` and does not run immediately.
+//! - Without a network the bank sync stays due, since every bank would fail.
 //! - A failing job still records `now` and waits for its next slot instead of retrying every minute.
 //! - `last_runs` is updated in memory before writing to `app_setting`, so a transient DB write
 //!   failure does not cause minute-by-minute retries.
@@ -361,6 +362,12 @@ impl CatchUpScheduler {
 
     /// Checks all five cron jobs in order and runs any whose first slot after `last_run` is `<= now`.
     pub async fn tick(&self, state: Option<&AppState>) {
+        self.tick_with(state, true).await;
+    }
+
+    /// Without a network, as a laptop often is when it wakes, the bank sync keeps its slot and its
+    /// share of the daily limit for the first tick back `online`.
+    pub async fn tick_with(&self, state: Option<&AppState>, online: bool) {
         let sync_times = self
             .store
             .load(DAILY_SYNC_TIMES_KEY)
@@ -400,6 +407,13 @@ impl CatchUpScheduler {
                 _ => job.schedule.next_after(last, zone),
             };
             if next <= now {
+                if job.name == DAILY_BANK_SYNC && !online {
+                    tracing::debug!(
+                        "No network for {} -- trying again at the next tick",
+                        job.name
+                    );
+                    continue;
+                }
                 tracing::info!(
                     "Running {} (slot {}, last run {last})",
                     job.name,
@@ -780,6 +794,28 @@ mod tests {
         scheduler.tick(None).await;
 
         assert_eq!(runner.count(DAILY_BANK_SYNC), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wake_without_network_keeps_the_bank_sync_for_later() {
+        let store = Arc::new(MemStore::new());
+        let runner = Arc::new(RecordingRunner::new());
+        set_last(&store, DAILY_BANK_SYNC, "2026-11-14T08:00:30");
+        set_last(&store, DAILY_SNAPSHOTS, "2026-11-14T08:05:30");
+        let (clock, scheduler) = make("2026-11-15T08:10:00", store.clone(), runner.clone());
+
+        // Longer than the daily limit would allow if each attempt counted.
+        for _ in 0..=MAX_DAILY_SYNCS {
+            scheduler.tick_with(None, false).await;
+            clock.advance(StdDuration::from_secs(60));
+        }
+        // The balance of the day needs no bank.
+        assert_eq!(runner.calls(), vec![DAILY_SNAPSHOTS]);
+        assert_eq!(store.get(DAILY_SYNC_COUNT_KEY), None);
+
+        scheduler.tick_with(None, true).await;
+        scheduler.tick_with(None, true).await;
+        assert_eq!(runner.calls(), vec![DAILY_SNAPSHOTS, DAILY_BANK_SYNC]);
     }
 
     #[tokio::test]

@@ -182,13 +182,13 @@ alpha_banks() {
         return
     fi
 
-    # Reuse the same routes as the supervisor. AMEX needs system Firefox
-    # and policies, so it hosts the others when present. Camoufox needs
+    # Reuse the same routes as the supervisor. AMEX and Revolut need system
+    # Firefox and policies: their image hosts the others when present. Camoufox needs
     # Xvfb and can host Chromium. A Chromium-only group needs neither.
     local bank engine selected image
     local engines=,
     for bank in "${banks[@]}"; do
-        if [[ $bank == amex ]]; then
+        if [[ $bank == amex || $bank == revolut ]]; then
             engine=amex
         elif grep -qi "^${bank//-/_}_AUTH_URL=" browser.env; then
             engine=chromium
