@@ -435,12 +435,33 @@ async fn a_quick_sync_asks_once_with_the_saved_session_and_never_signs_in() {
             "{error}"
         );
         let status = client.get("/api/revolut/status").send().await.json();
-        assert_eq!(
-            status["sessionSaved"],
-            error != "SESSION_EXPIRED",
-            "{error}"
-        );
+        let ended = error == "SESSION_EXPIRED";
+        assert_eq!(status["sessionSaved"], !ended, "{error}");
+        assert_eq!(status["expired"] == true, ended, "{error}");
     }
+    // The member was told: the daily sync does not ask the bank again.
+    let daily = revolut::resync_reporting(&app.state, id).await;
+    assert_eq!(daily.status, SyncStatus::NeedsReauth);
+    assert_eq!(reads(&sidecar).await, 1);
+}
+
+#[tokio::test]
+async fn a_read_the_member_asked_for_says_when_this_computer_has_no_session_left() {
+    let sidecar = MockServer::start().await;
+    let app = desktop_app(&sidecar).await;
+    let (client, _) = admin(&app).await;
+    sign_in_on_desktop(&app, &client, &sidecar).await;
+    answer_sync(&sidecar, 401, json!({"error":"LOCAL_SESSION_MISSING"})).await;
+    assert_eq!(
+        discover(&app, &client).await["errorCode"],
+        "LOCAL_SESSION_MISSING"
+    );
+    let status = client.get("/api/revolut/status").send().await.json();
+    assert_eq!(status["expired"], true, "{status}");
+
+    sign_in_on_desktop(&app, &client, &sidecar).await;
+    let status = client.get("/api/revolut/status").send().await.json();
+    assert_eq!(status["expired"], Value::Null, "{status}");
 }
 
 #[tokio::test]
@@ -1157,13 +1178,11 @@ async fn desktop_restores_only_the_opted_in_session_and_rotates_it_after_a_resta
     assert!(events[0]["startedAt"].is_string());
     assert_eq!(count(&app, "SELECT count(*) FROM account").await, 1);
 
-    // Nothing left on this computer to read with: asked once, then the member signs in.
+    // The member saw the refusal: the daily sync asks nobody until they sign in.
     answer_sync(&bridge, 401, json!({"error":"LOCAL_SESSION_MISSING"})).await;
-    for _ in 0..2 {
-        let daily = revolut::resync_reporting(&app.state, id).await;
-        assert_eq!(daily.status, SyncStatus::NeedsReauth);
-    }
-    assert_eq!(reads(&bridge).await, 1);
+    let daily = revolut::resync_reporting(&app.state, id).await;
+    assert_eq!(daily.status, SyncStatus::NeedsReauth);
+    assert_eq!(reads(&bridge).await, 0);
     let status = client.get("/api/revolut/status").send().await.json();
     assert_eq!(status["expired"], true);
     assert_eq!(

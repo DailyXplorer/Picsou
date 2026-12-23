@@ -45,10 +45,12 @@ export function useRevolutDiscovery({ onStart, onFinished }: RevolutDiscoveryOpt
     setIsSyncing(false)
     if (data.error) {
       setErrorMsg(revolutErrorLabel(t, data), data.errorCode ?? null)
+      // The refusal may have ended the session: the page then offers the sign-in.
+      void queryClient.invalidateQueries({ queryKey: syncKeys.revolut() })
     } else {
       onFinished(data)
     }
-  }, [progress.data, isSyncing, onFinished, setErrorMsg, t])
+  }, [progress.data, isSyncing, onFinished, setErrorMsg, queryClient, t])
 
   function startDiscovery() {
     setErrorMsg(null)

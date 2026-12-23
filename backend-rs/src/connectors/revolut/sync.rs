@@ -337,6 +337,7 @@ pub(super) fn login_generation(state: &AppState, member_id: i64) -> u64 {
 pub(super) async fn discover(state: &AppState, member_id: i64, generation: u64) {
     let progress = &state.connectors.seams.revolut_progress;
     let logins = webview_logins(state);
+    let mut session = None;
     let outcome = JobError::caught(async {
         logins.require_generation(member_id, generation)?;
         // Without a sidecar or a Desktop bridge there is no login, so nothing to ask for.
@@ -344,13 +345,13 @@ pub(super) async fn discover(state: &AppState, member_id: i64, generation: u64) 
             return Err(JobError::Sync(SyncError::uncoded(SIGN_IN_UNAVAILABLE)));
         }
         // Only Desktop has a session to read with. A server hands over what the member's sign-in read.
-        let session = if is_desktop(state) {
-            let row = find_session(&state.db, member_id).await?;
-            let missing = super::desktop::MISSING;
-            Some(row.ok_or_else(|| SyncError::with_code(missing, missing))?)
-        } else {
-            None
-        };
+        if is_desktop(state) {
+            session = find_session(&state.db, member_id).await?;
+            if session.is_none() {
+                let missing = super::desktop::MISSING;
+                return Err(SyncError::with_code(missing, missing).into());
+            }
+        }
         let harvested = adapter::sync(state, member_id, session.as_ref()).await?;
         let preview = build_preview(state, &harvested, member_id).await?;
         Ok::<_, JobError>((harvested, preview))
@@ -364,7 +365,7 @@ pub(super) async fn discover(state: &AppState, member_id: i64, generation: u64) 
     {
         Ok((harvested, preview)) => progress.discovered(member_id, preview, harvested),
         Err(JobError::Sync(error)) => {
-            record_failure(state, member_id, Stage::Read, &error).await;
+            record_failure(state, member_id, session.as_ref(), Stage::Read, &error).await;
             progress.error(member_id, friendly(&error.message), error.code());
         }
         Err(other) => {
@@ -434,10 +435,21 @@ async fn find_active_account(
     }
 }
 
-/// Persists the selected subset of the last discovery. Additive: an account left unselected is
-/// never deleted. `voluntary` (an explicit Add-account) lifts the soft-delete tombstone of each
-/// selected account; an auto-sync confirm leaves a deleted account deleted.
-async fn record_failure(state: &AppState, member_id: i64, step: Stage, error: &SyncError) {
+/// Keeps the failure. When only a sign-in can help, the session also reads as expired, whether the
+/// member or the daily job asked: the page then offers the sign-in and the daily job stops asking.
+async fn record_failure(
+    state: &AppState,
+    member_id: i64,
+    session: Option<&SessionRow>,
+    step: Stage,
+    error: &SyncError,
+) {
+    if let Some(row) = session
+        && SourceSyncResult::requires_sign_in(SOURCE, error.code(), Some(&error.message))
+        && let Err(e) = mark_expired(state, row).await
+    {
+        tracing::warn!("Could not mark the Revolut session of member {member_id}: {e}");
+    }
     // Older adapters return an uncoded message. Only a fixed code can be kept.
     let code = error.code().unwrap_or(&error.message);
     let step = match code {
@@ -462,6 +474,9 @@ async fn record_failure(state: &AppState, member_id: i64, step: Stage, error: &S
     .await;
 }
 
+/// Persists the selected subset of the last discovery. Additive: an account left unselected is
+/// never deleted. `voluntary` (an explicit Add-account) lifts the soft-delete tombstone of each
+/// selected account; an auto-sync confirm leaves a deleted account deleted.
 pub async fn confirm_sync(
     state: &AppState,
     member_id: i64,
@@ -1415,19 +1430,12 @@ async fn resync_session(state: &AppState, member_id: i64, session: SessionRow) -
         // The bank refused nothing: no failure to keep, and nobody to ask to sign in again.
         Ok(false) => result(SyncStatus::Skipped, "Session changed during sync"),
         Err(JobError::Sync(error)) => {
-            record_failure(state, member_id, stage, &error).await;
-            let outcome =
-                SourceSyncResult::from_sync_exception(SOURCE, error.code(), Some(&error.message));
-            if outcome.status == SyncStatus::NeedsReauth
-                && let Err(e) = mark_expired(state, &session).await
-            {
-                tracing::warn!("Could not mark the Revolut session of member {member_id}: {e}");
-            }
+            record_failure(state, member_id, Some(&session), stage, &error).await;
             tracing::warn!(
                 "Revolut scheduled sync failed for member {member_id} (code={})",
                 error.code().unwrap_or("null")
             );
-            outcome
+            SourceSyncResult::from_sync_exception(SOURCE, error.code(), Some(&error.message))
         }
         Err(other) => {
             history::record(
