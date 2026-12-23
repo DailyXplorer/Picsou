@@ -1,6 +1,6 @@
 //! RevolutController (track T6): a manual sync is a background discovery the frontend polls for
 //! live progress (phase, approval countdown, accounts found); the member then picks the accounts
-//! to import and confirms. The scheduler's unattended resync imports everything at once.
+//! to import and confirms. The scheduler never harvests: a sign-in is always interactive.
 
 mod adapter;
 mod desktop;
@@ -78,7 +78,7 @@ impl Validate for ConfirmSyncRequest {
 }
 
 /// Starts a discovery in the background with the member's last sign-in and answers 202 with its
-/// progress; a discovery already running is only reported.
+/// progress; a discovery already running is only reported. The request body, if any, is ignored.
 async fn sync_now(State(state): State<AppState>, auth: Auth, ip: ClientIp) -> AppResult<Response> {
     consume(&state, &policies::REVOLUT_AUTH, &ip, RATE_LIMITED)?;
     let member_id = auth.member_id;

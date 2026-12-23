@@ -1,0 +1,1 @@
+- **The scheduled sync now asks a connected Revolut member on Picsou Desktop to sign in again** when no open or kept session can be read. It used to report Revolut as not connected ("No remembered credentials").

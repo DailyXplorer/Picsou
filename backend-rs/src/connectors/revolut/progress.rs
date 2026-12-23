@@ -1,5 +1,6 @@
 //! SyncProgressService for Revolut: the live progress of a member's background discovery, and the
-//! harvested accounts held in memory between the discovery and its confirm. Not durable across a restart by design: a confirm with nothing pending fails clearly.
+//! harvested accounts held in memory between the discovery and its confirm. Not
+//! durable across a restart by design: a confirm with nothing pending fails clearly.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -103,33 +104,28 @@ pub struct PhaseUpdate {
 }
 
 #[derive(Default)]
-struct Inner {
-    jobs: HashMap<i64, Job>,
-}
-
-#[derive(Default)]
 pub struct RevolutProgress {
-    inner: Mutex<Inner>,
+    jobs: Mutex<HashMap<i64, Job>>,
 }
 
 impl RevolutProgress {
-    fn inner(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    fn jobs(&self) -> MutexGuard<'_, HashMap<i64, Job>> {
+        self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Starts a job for the member unless one is running; true when this call should submit it.
     pub fn start_if_idle(&self, member_id: i64, now: DateTime<Utc>) -> bool {
-        let mut inner = self.inner();
-        if inner.jobs.get(&member_id).is_some_and(|job| job.running) {
+        let mut jobs = self.jobs();
+        if jobs.get(&member_id).is_some_and(|job| job.running) {
             return false;
         }
-        inner.jobs.insert(member_id, Job::new(now));
+        jobs.insert(member_id, Job::new(now));
         true
     }
 
     /// The member's job, or the idle default when none was ever started.
     pub fn status(&self, member_id: i64, now: DateTime<Utc>) -> SyncProgress {
-        self.inner().jobs.get(&member_id).map_or_else(
+        self.jobs().get(&member_id).map_or_else(
             || SyncProgress {
                 running: false,
                 phase: None,
@@ -146,7 +142,7 @@ impl RevolutProgress {
     }
 
     pub fn phase(&self, member_id: i64, update: PhaseUpdate) {
-        if let Some(job) = self.inner().jobs.get_mut(&member_id) {
+        if let Some(job) = self.jobs().get_mut(&member_id) {
             job.phase = Some(update.phase);
             if update.remaining_seconds.is_some() {
                 job.remaining_seconds = update.remaining_seconds;
@@ -167,7 +163,7 @@ impl RevolutProgress {
         preview: Vec<DiscoveredRevolutAccount>,
         raw: Vec<RevolutAccountData>,
     ) {
-        if let Some(job) = self.inner().jobs.get_mut(&member_id) {
+        if let Some(job) = self.jobs().get_mut(&member_id) {
             job.accounts_found = i32::try_from(raw.len()).ok();
             job.preview = Some(preview);
             job.pending_discovery = Some(raw);
@@ -176,26 +172,26 @@ impl RevolutProgress {
         }
     }
 
-    /// Takes the pending discovery, empty when there is none.
+    /// Takes the pending discovery (empty when none).
     pub fn take_pending(&self, member_id: i64) -> Vec<RevolutAccountData> {
-        let mut inner = self.inner();
-        let job = inner.jobs.get_mut(&member_id);
-        job.and_then(|job| job.pending_discovery.take())
+        self.jobs()
+            .get_mut(&member_id)
+            .and_then(|job| job.pending_discovery.take())
             .unwrap_or_default()
     }
 
     /// Forget the preview as well, or a late confirmation could recreate
     /// the disconnected session. A running task will report its cancellation.
     pub fn forget(&self, member_id: i64) {
-        let mut inner = self.inner();
-        if inner.jobs.get(&member_id).is_some_and(|job| !job.running) {
-            inner.jobs.remove(&member_id);
+        let mut jobs = self.jobs();
+        if jobs.get(&member_id).is_some_and(|job| !job.running) {
+            jobs.remove(&member_id);
         }
     }
 
     /// `code` is the stable code the UI translates, None when the failure has none.
     pub fn error(&self, member_id: i64, message: &str, code: Option<&str>) {
-        if let Some(job) = self.inner().jobs.get_mut(&member_id) {
+        if let Some(job) = self.jobs().get_mut(&member_id) {
             job.error = Some(message.to_owned());
             job.error_code = code.map(str::to_owned);
             job.done = true;

@@ -40,7 +40,7 @@ export function RevolutTab() {
   const revolutReady = isRevolutReady(status)
   // Revolut refused the saved session: reading again would only be refused, so signing in is the
   // one action left.
-  const mustReconnect = webviewSupported && status?.expired === true
+  const mustReconnect = status?.expired === true
   // Remote-browser installs never quick-sync, but a connected member must still be able to forget
   // the session and its browser profile.
   const canForget = revolutReady || status?.connected === true

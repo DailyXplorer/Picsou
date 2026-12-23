@@ -45,7 +45,6 @@ const { RevolutWizard } = await import('@/components/shared/AddAccountWizards')
 
 const DISCONNECTED = {
   connected: false,
-  remembered: false,
   lastSyncedAt: null,
 }
 
@@ -119,7 +118,7 @@ describe('RevolutTab', () => {
 
   it('offers sign-in as the primary action, never a quick sync, to a connected member in remote-browser mode', async () => {
     apiGet.mockResolvedValue({
-      data: { connected: true, remembered: false, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true, remoteLogin: true },
+      data: { connected: true, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true, remoteLogin: true },
     })
     renderTab()
 
@@ -127,7 +126,7 @@ describe('RevolutTab', () => {
     expect(signIn).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'sync.revolut.sync' })).toBeNull()
     expect(screen.queryByText('sync.revolut.connected')).toBeNull()
-    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync', expect.anything())
+    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync')
   })
 
   it('swaps the remote browser for the fetching state once signed in, while the accounts are read', async () => {
@@ -201,7 +200,7 @@ describe('RevolutTab', () => {
   })
 
   it('does not call an expired session connected', async () => {
-    apiGet.mockResolvedValue({ data: { ...DISCONNECTED, connected: true, remembered: true, expired: true } })
+    apiGet.mockResolvedValue({ data: { ...DISCONNECTED, connected: true, webviewLoginSupported: true, expired: true } })
     renderTab()
 
     expect(await screen.findByText('sync.all.sessionExpired')).toBeInTheDocument()
@@ -226,7 +225,7 @@ describe('RevolutTab', () => {
           data:
             statusCalls === 1
               ? { ...DISCONNECTED, webviewLoginSupported: true }
-              : { connected: true, remembered: false, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true },
+              : { connected: true, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true },
         })
       }
       if (url === '/revolut/webview/status/wv-revo-2') {
@@ -287,8 +286,8 @@ describe('RevolutTab', () => {
       if (url === '/revolut/status') {
         return Promise.resolve({
           data: connected
-            ? { connected: true, remembered: false, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true }
-            : { connected: false, remembered: false, lastSyncedAt: null, webviewLoginSupported: true },
+            ? { connected: true, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true }
+            : { connected: false, lastSyncedAt: null, webviewLoginSupported: true },
         })
       }
       return Promise.reject(new Error(`unexpected ${url}`))
@@ -324,7 +323,7 @@ describe('RevolutTab', () => {
     apiGet.mockImplementation((url: string) => {
       if (url === '/revolut/status') {
         return Promise.resolve({
-          data: { connected, remembered: false, lastSyncedAt: null, webviewLoginSupported: true, remoteLogin: true },
+          data: { connected, lastSyncedAt: null, webviewLoginSupported: true, remoteLogin: true },
         })
       }
       return Promise.reject(new Error(`unexpected ${url}`))
@@ -353,8 +352,8 @@ describe('RevolutTab', () => {
       if (url === '/revolut/status') {
         return Promise.resolve({
           data: connected
-            ? { connected: true, remembered: false, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true }
-            : { connected: false, remembered: false, lastSyncedAt: null, webviewLoginSupported: true },
+            ? { connected: true, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true }
+            : { connected: false, lastSyncedAt: null, webviewLoginSupported: true },
         })
       }
       if (url === '/revolut/webview/status/wv-revo-exp') {
@@ -393,8 +392,8 @@ describe('RevolutTab', () => {
       if (url === '/revolut/status') {
         return Promise.resolve({
           data: connected
-            ? { connected: true, remembered: false, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true }
-            : { connected: false, remembered: false, lastSyncedAt: null, webviewLoginSupported: true },
+            ? { connected: true, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true }
+            : { connected: false, lastSyncedAt: null, webviewLoginSupported: true },
         })
       }
       return Promise.reject(new Error(`unexpected ${url}`))
@@ -439,7 +438,7 @@ describe('RevolutTab', () => {
     apiGet.mockImplementation((url: string) => {
       if (url === '/revolut/status') {
         return Promise.resolve({
-          data: { connected: false, remembered: false, lastSyncedAt: null, webviewLoginSupported: true },
+          data: { connected: false, lastSyncedAt: null, webviewLoginSupported: true },
         })
       }
       return Promise.reject(new Error(`unexpected ${url}`))
@@ -469,8 +468,8 @@ describe('RevolutTab', () => {
       if (url === '/revolut/status') {
         return Promise.resolve({
           data: connected
-            ? { connected: true, remembered: false, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true }
-            : { connected: false, remembered: false, lastSyncedAt: null, webviewLoginSupported: true },
+            ? { connected: true, lastSyncedAt: '2026-11-21T12:00:00Z', webviewLoginSupported: true }
+            : { connected: false, lastSyncedAt: null, webviewLoginSupported: true },
         })
       }
       if (url === '/revolut/webview/status/wv-revo-fail') {

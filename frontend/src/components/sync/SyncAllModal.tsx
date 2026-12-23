@@ -337,7 +337,7 @@ interface SyncAllModalProps {
 
 /**
  * Every provider connection with its status, synced in place from one dialog. A row that needs its
- * own form (Finary, an expired session, Revolut on a server) opens its Sync
+ * own form (Finary, an expired session, Revolut without an open Desktop session) opens its Sync
  * tab instead, and a row spins while its server-side job is queued or running.
  */
 export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAllModalProps) {
@@ -375,9 +375,9 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     || trStatus?.lastSyncCompletedAt != null
   const hasTrAccount = (accounts?.some(a => a.provider === 'Trade Republic') ?? false) || hasTrSession
   // Same "keep visible across soft-delete" rule as TR — see comment above.
-  // Remembered credentials play the role expiresAt played for TR: they mean
-  // a Revolut connection exists even if every synced account was soft-deleted.
-  const hasRevolutSession = revolutStatus?.connected === true || revolutStatus?.remembered === true
+  // The session row plays the role expiresAt played for TR: it means a Revolut connection
+  // exists even if every synced account was soft-deleted.
+  const hasRevolutSession = revolutStatus?.connected === true
   const hasRevolutAccount = (accounts?.some(a => a.provider === 'Revolut') ?? false) || hasRevolutSession
   const revolutReady = isRevolutReady(revolutStatus)
 
@@ -581,8 +581,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
       providerType: 'revolut',
       name: 'Revolut',
       status: !revolutReady ? 'SESSION_EXPIRED' : revolutStatus?.expired ? 'SIGN_IN' : 'active',
-      // On a server the row's own button can send the saved login. The desktop app has none.
-      needsReauth: revolutStatus?.expired === true && revolutStatus.webviewLoginSupported === true,
+      needsReauth: revolutStatus?.expired === true,
       lastSyncedAt: revolutAccount?.lastSyncedAt ?? revolutStatus?.lastSyncedAt ?? null,
     })
   }
@@ -752,8 +751,8 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     t,
   ])
 
-  // Revolut discovery job finished: surface its error, or confirm everything it found.
-  // voluntary=false keeps accounts the user deleted from coming back.
+  // Revolut discovery job finished: surface its error, or confirm everything
+  // it found. voluntary=false keeps accounts the user deleted from coming back.
   useEffect(() => {
     const running = revolutProgress.data?.running
     if (revolutPolling && prevRevolutRunningRef.current === true && running === false) {
@@ -822,10 +821,9 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
   }, [trStatus?.isActive, revolutReady, syncInPlace, navigate, onOpenChange])
 
   // The rows "Sync all" can refresh without the member. The others keep their own button and never
-  // spin: a row that owns a surface (`ownTab`), TR without a session (inline auth) or Revolut once
-  // its session expired.
+  // spin: a row that owns a surface (`ownTab`) or TR without a session (inline auth).
   const isBatchSyncable = useCallback((c: SyncConnection) =>
-    !c.retryStatus && !ownTab(c, revolutReady) && c.status !== 'SIGN_IN' &&
+    !c.retryStatus && !ownTab(c, revolutReady) &&
     !(c.providerType === 'bank' && c.needsReauth) &&
     !(c.providerType === 'tr' && !trStatus?.isActive)
   , [trStatus?.isActive, revolutReady])

@@ -1225,7 +1225,6 @@ export interface RevolutSessionStatus {
   /** Picsou Desktop only: whether the encrypted WebView session is saved on this device. */
   sessionSaved?: boolean
   connected: boolean
-  remembered: boolean
   lastSyncedAt: string | null
   /** Present and true when an interactive login is available: the Desktop WebView or the remote browser. */
   webviewLoginSupported?: boolean

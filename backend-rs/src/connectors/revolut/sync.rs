@@ -46,7 +46,8 @@ const REMOTE_ATTEMPT_SECONDS: i64 = 660;
 /// hook harvests (bounded at `COMPLETE_TIMEOUT_SECONDS` = 900 s there), so a valid attempt can
 /// outlast `REMOTE_ATTEMPT_SECONDS`. 900 s plus a minute of margin keeps the pending entry alive.
 const REMOTE_FETCHING_ATTEMPT_SECONDS: i64 = 960;
-const REMOTE_NEEDS_SIGN_IN: &str = "Sign in to Revolut from the Sync page to refresh";
+const SIGN_IN_UNAVAILABLE: &str = "Revolut sign-in is not available on this install.";
+const NEEDS_SIGN_IN: &str = "Sign in to Revolut from the Sync page to refresh";
 
 /// Picsou Desktop: the interactive login runs in the app's own WebView, through the Tauri bridge.
 pub(super) fn is_desktop(state: &AppState) -> bool {
@@ -59,8 +60,7 @@ fn remote_browser_available(state: &AppState) -> bool {
     !base.is_empty() && !is_native_url(base)
 }
 
-/// Server and Docker installs: the member signs in through the remote browser and Picsou stores
-/// no credentials, so only an interactive sign-in refreshes the data.
+/// Server and Docker installs: the member signs in through the remote browser.
 pub fn remote_login(state: &AppState) -> bool {
     remote_browser_available(state) && !is_desktop(state)
 }
@@ -190,10 +190,9 @@ fn webview_logins(state: &AppState) -> Arc<WebviewLogins> {
         .local::<WebviewLogins>("revolut-webview")
 }
 
-/// The scheduled sweep of abandoned Revolut logins.
+/// The scheduled sweep of abandoned Revolut WebView logins.
 pub fn evict_expired_pending_logins(state: &AppState) -> usize {
-    let now = state.clock.now();
-    webview_logins(state).evict_expired(now)
+    webview_logins(state).evict_expired(state.clock.now())
 }
 
 #[serde_with::skip_serializing_none]
@@ -266,8 +265,6 @@ static EXCHANGED_FROM_EUR: LazyLock<Regex> = LazyLock::new(|| {
 #[serde(rename_all = "camelCase")]
 pub struct StatusResponse {
     pub connected: bool,
-    /// No login is stored any more. Kept for clients of an earlier release.
-    pub remembered: bool,
     pub last_synced_at: Option<DateTime<Utc>>,
     /// Present and `true` only on Picsou Desktop where native OS WebView login is available.
     pub webview_login_supported: Option<bool>,
@@ -275,7 +272,7 @@ pub struct StatusResponse {
     /// Present and `true` once a sync found no session Revolut accepts, until the member signs in.
     pub expired: Option<bool>,
     /// Present and `true` only on server and Docker installs, where the member signs in through
-    /// the remote browser and no credentials are stored.
+    /// the remote browser.
     pub remote_login: Option<bool>,
 }
 
@@ -342,6 +339,10 @@ pub(super) async fn discover(state: &AppState, member_id: i64, generation: u64) 
     let logins = webview_logins(state);
     let outcome = JobError::caught(async {
         logins.require_generation(member_id, generation)?;
+        // Without a sidecar or a Desktop bridge there is no login, so nothing to ask for.
+        if !webview_supported(state) {
+            return Err(JobError::Sync(SyncError::uncoded(SIGN_IN_UNAVAILABLE)));
+        }
         // Only Desktop has a session to read with. A server hands over what the member's sign-in read.
         let session = if is_desktop(state) {
             let row = find_session(&state.db, member_id).await?;
@@ -516,7 +517,7 @@ pub async fn confirm_sync(
         &categorization,
     )
     .await?;
-    mark_confirmed(state, &mut tx.as_handle(), member_id).await?;
+    mark_session_synced(state, &mut tx.as_handle(), member_id).await?;
     tx.commit().await?;
     drop(write);
     history::record(state, member_id, Connector::Revolut, None, Event::Synced).await;
@@ -608,36 +609,39 @@ async fn persist_selected(
     Ok(updated)
 }
 
-/// The row says that the member confirmed an import, and when. It holds no phone number or passcode:
-/// what an older release stored goes.
-async fn mark_confirmed(
+/// The row is upserted with a fresh lastSyncedAt after every confirmed sync: it marks that the
+/// connector has produced this member's pockets, and that the session it used is not expired.
+async fn mark_session_synced(
     state: &AppState,
     conn: &mut DbHandle<'_>,
     member_id: i64,
 ) -> AppResult<()> {
     let now = state.clock.now();
-    let updated = crate::db::query(
-        "UPDATE revolut_session SET credentials_enc = NULL, remember_credentials = FALSE, \
-         last_synced_at = $2, updated_at = $2, expires_at = NULL WHERE member_id = $1",
-    )
-    .bind(member_id)
-    .bind(now)
-    .execute(&mut *conn)
-    .await?;
-    if updated.rows_affected() > 0 {
-        return Ok(());
+    match find_session(&mut *conn, member_id).await? {
+        Some(session) => {
+            crate::db::query(
+                "UPDATE revolut_session SET last_synced_at = $2, updated_at = $2, expires_at = NULL \
+                 WHERE id = $1",
+            )
+            .bind(session.id)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        }
+        None => {
+            if members::find_by_id(&mut *conn, member_id).await?.is_none() {
+                return Err(AppError::NotFound("Family member not found".to_owned()));
+            }
+            crate::db::query(
+                "INSERT INTO revolut_session (member_id, last_synced_at, created_at, updated_at) \
+                 VALUES ($1, $2, $2, $2)",
+            )
+            .bind(member_id)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        }
     }
-    if members::find_by_id(&mut *conn, member_id).await?.is_none() {
-        return Err(AppError::NotFound("Family member not found".to_owned()));
-    }
-    crate::db::query(
-        "INSERT INTO revolut_session (member_id, last_synced_at, created_at, updated_at) \
-         VALUES ($1, $2, $2, $2)",
-    )
-    .bind(member_id)
-    .bind(now)
-    .execute(&mut *conn)
-    .await?;
     Ok(())
 }
 
@@ -909,8 +913,8 @@ async fn ensure_session_row(
                 return Err(AppError::NotFound("Family member not found".to_owned()));
             }
             crate::db::query(
-                "INSERT INTO revolut_session (member_id, credentials_enc, remember_credentials, \
-                 last_synced_at, created_at, updated_at, webview_session_enc) VALUES ($1, NULL, FALSE, NULL, $2, $2, $3)",
+                "INSERT INTO revolut_session (member_id, last_synced_at, created_at, updated_at, \
+                 webview_session_enc) VALUES ($1, NULL, $2, $2, $3)",
             )
             .bind(member_id)
             .bind(now)
@@ -1216,7 +1220,6 @@ pub async fn get_status(state: &AppState, member_id: i64) -> AppResult<StatusRes
             .is_empty();
     Ok(StatusResponse {
         connected: session.is_some() || has_wallets,
-        remembered: false,
         session_saved: is_desktop(state).then(|| {
             session
                 .as_ref()
@@ -1368,10 +1371,10 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
     let session = match find_session(&state.db, member_id).await {
         // The sidecar serves its harvest once, right after an interactive sign-in: a scheduled
         // call would only be refused, so never make it.
-        Ok(Some(_)) if remote_login(state) => {
-            return result(SyncStatus::NeedsReauth, REMOTE_NEEDS_SIGN_IN);
+        Ok(Some(_)) if !is_desktop(state) => {
+            return result(SyncStatus::NeedsReauth, NEEDS_SIGN_IN);
         }
-        Ok(Some(row)) if is_desktop(state) && row.last_synced_at.is_some() => row,
+        Ok(Some(row)) if row.last_synced_at.is_some() => row,
         Ok(_) => {
             return result(
                 SyncStatus::SkippedNotConnected,

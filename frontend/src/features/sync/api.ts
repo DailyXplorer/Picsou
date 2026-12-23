@@ -512,7 +512,7 @@ export const revolutApi = {
     api.get<RevolutSessionStatus>('/revolut/status').then(r => r.data),
 
   startSync: () =>
-    api.post<SyncProgress>('/revolut/sync', {}).then(r => r.data),
+    api.post<SyncProgress>('/revolut/sync').then(r => r.data),
 
   getSyncProgress: () =>
     api.get<SyncProgress>('/revolut/sync/progress').then(r => r.data),

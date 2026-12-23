@@ -490,7 +490,7 @@ export function useDisconnectLouve() {
 }
 
 // ---------------------------------------------------------------------------
-// Revolut (interactive sign-in, then discovery and confirm)
+// Revolut (discovery of the harvest left by the member's interactive login)
 // ---------------------------------------------------------------------------
 
 export function useRevolutStatus() {
