@@ -1,0 +1,1 @@
+- **Revolut no longer reads as connected once its session has expired.** Picsou says the session expired and stops opening Revolut every day until you sign in again.

@@ -128,6 +128,14 @@ describe('RevolutTab', () => {
     expect(await screen.findByText('sync.revolut.webview.connect')).toBeInTheDocument()
   })
 
+  it('does not call an expired session connected', async () => {
+    apiGet.mockResolvedValue({ data: { ...DISCONNECTED, connected: true, remembered: true, expired: true } })
+    renderTab()
+
+    expect(await screen.findByText('sync.all.sessionExpired')).toBeInTheDocument()
+    expect(screen.queryByText('sync.revolut.connected')).not.toBeInTheDocument()
+  })
+
   it('polls WebView status on Desktop and auto-confirms discovered accounts', async () => {
     let statusCalls = 0
     apiGet.mockImplementation((url: string) => {

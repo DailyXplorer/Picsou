@@ -325,6 +325,53 @@ async fn remember_login(
 }
 
 #[tokio::test]
+async fn an_expired_session_is_asked_once_then_waits_for_the_member() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, id) = admin(&app).await;
+    remember_login(&app, &client, &sidecar).await;
+    let expired = async || {
+        let status = client.get("/api/revolut/status").send().await.json();
+        status["expired"].clone()
+    };
+    let scheduled = async || revolut::resync_reporting(&app.state, id).await.status;
+
+    // An outage says nothing about the session: the next run asks again.
+    answer_sync(&sidecar, 502, json!({"error":"UPSTREAM_UNAVAILABLE"})).await;
+    assert_eq!(scheduled().await, SyncStatus::Failed);
+    assert_eq!(expired().await, Value::Null);
+
+    answer_sync(&sidecar, 401, json!({"error":"SESSION_EXPIRED"})).await;
+    assert_eq!(scheduled().await, SyncStatus::NeedsReauth);
+    assert_eq!(scheduled().await, SyncStatus::NeedsReauth);
+    assert_eq!(reads(&sidecar).await, 1);
+    assert_eq!(expired().await, json!(true));
+    let events = client.get("/api/sync/history").send().await.json();
+    let refused = events.as_array().unwrap().iter();
+    let refused = refused.filter(|event| event["code"] == "SESSION_EXPIRED");
+    assert_eq!(refused.count(), 1, "{events}");
+
+    remember_login(&app, &client, &sidecar).await;
+    assert_eq!(expired().await, Value::Null);
+    answer_sync(&sidecar, 200, wallet()).await;
+    assert_eq!(scheduled().await, SyncStatus::Synced);
+}
+
+async fn reads(sidecar: &MockServer) -> usize {
+    let requests = sidecar.received_requests().await.unwrap();
+    requests.iter().filter(|r| r.url.path() == "/sync").count()
+}
+
+async fn answer_sync(sidecar: &MockServer, status: u16, body: Value) {
+    sidecar.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(sidecar)
+        .await;
+}
+
+#[tokio::test]
 async fn a_week_of_scheduled_reads_isolates_bnp_expiry_from_revolut() {
     use super::support::{next_daily_sync, store_session};
     use picsou::ledger::sidecar::SidecarBank;
@@ -1128,6 +1175,16 @@ async fn desktop_restores_only_the_opted_in_session_and_rotates_it_after_a_resta
     assert_eq!(events[0]["startedAt"], events[6]["at"]);
     assert!(events[0]["startedAt"].is_string());
     assert_eq!(count(&app, "SELECT count(*) FROM account").await, 1);
+
+    // Nothing left on this computer to read with: asked once, then the member signs in.
+    answer_sync(&bridge, 401, json!({"error":"LOCAL_SESSION_MISSING"})).await;
+    for _ in 0..2 {
+        let daily = revolut::resync_reporting(&app.state, id).await;
+        assert_eq!(daily.status, SyncStatus::NeedsReauth);
+    }
+    assert_eq!(reads(&bridge).await, 1);
+    let status = client.get("/api/revolut/status").send().await.json();
+    assert_eq!(status["expired"], true);
     assert_eq!(
         client.delete("/api/revolut/session").send().await.status,
         204

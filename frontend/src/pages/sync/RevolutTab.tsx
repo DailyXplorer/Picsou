@@ -109,7 +109,11 @@ export function RevolutTab() {
 
   return (
     <div className="flex flex-col gap-6">
-      <ConnectorStatus connected={revolutReady} activeLabel={t('sync.revolut.connected')}>
+      <ConnectorStatus
+        connected={revolutReady}
+        activeLabel={t('sync.revolut.connected')}
+        attention={revolutReady && status?.expired ? { label: t('sync.all.sessionExpired'), severity: 'warning' } : undefined}
+      >
         {status?.lastSyncedAt && (
           <ConnectorNote>
             {t('common.labelColon', { label: t('sync.revolut.lastSync') })} {formatDateTime(status.lastSyncedAt)}

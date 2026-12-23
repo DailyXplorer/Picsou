@@ -600,8 +600,12 @@ its table. Enable Banking has one table per bank.
 - The cause comes from the error code alone. A session the bank revoked early and
   one that reached its term give the same answer, so both read as refused by the bank.
 
-The integration tests replay 7, 31 and 90 days with simulated banks. They check
-what Picsou makes of an answer. They say nothing about how long a real bank keeps
+`backend-rs/tests/integration/sync/ninety_days.rs` replays 90 days of the daily job
+with one bank per row of the table below, wallets aside, and two members at that
+bank. The days hold an outage, a dropped connection, a renewal followed by a failed read,
+three days of sleep, a restart, a refusal, a new sign-in and a disconnection during
+an import. After a refusal, no bank is asked again until the member signs in.
+These tests check what Picsou makes of an answer. They say nothing about how long a real bank keeps
 a session: only the table of a running instance does.
 
 | Access | Sources | Kept between syncs | Known end | Ends for good when |

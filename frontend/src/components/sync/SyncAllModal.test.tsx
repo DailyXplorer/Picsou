@@ -1456,14 +1456,28 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
   })
 
-  it('says so when the batch found the Revolut session expired', async () => {
-    revolutStatus = REVOLUT_REMEMBERED
-    round = { ...runningRound(), running: false, steps: [{ source: 'revolut', outcome: 'NEEDS_REAUTH' }] }
+  it('leaves an expired Revolut session to its own button', async () => {
+    revolutStatus = { ...REVOLUT_REMEMBERED, expired: true }
+    amundiStatus = AMUNDI_INACTIVE
+    accountsFixture = [REVOLUT_ACCOUNT]
     renderModal()
 
     const row = within((await screen.findByText('Revolut')).closest('li') as HTMLElement)
     expect(await row.findByText('sync.all.sessionExpired')).toBeInTheDocument()
     expect(row.getByRole('button', { name: 'sync.all.syncOne' })).not.toHaveAttribute('aria-disabled')
+    // Nothing else to refresh: a batch would do nothing.
+    expect(screen.getByRole('button', { name: /sync\.all\.syncAll/ })).toHaveAttribute('aria-disabled', 'true')
+  })
+
+  it('opens the Revolut tab to sign in again on the desktop app', async () => {
+    revolutStatus = { connected: true, remembered: false, lastSyncedAt: null, webviewLoginSupported: true, expired: true }
+    renderModal()
+
+    const row = within((await screen.findByText('Revolut')).closest('li') as HTMLElement)
+    expect(await row.findByText('sync.all.sessionExpired')).toBeInTheDocument()
+    fireEvent.click(row.getByRole('button', { name: 'sync.all.openRevolut' }))
+    expect(navigate).toHaveBeenCalledWith('/sync?tab=revolut')
+    expect(apiPost).not.toHaveBeenCalled()
   })
 
   it('never navigates nor closes the modal when Revolut has no remembered session', async () => {

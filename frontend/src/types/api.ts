@@ -1229,6 +1229,8 @@ export interface RevolutSessionStatus {
   lastSyncedAt: string | null
   /** Present and true on Picsou Desktop where native OS WebView login is available. */
   webviewLoginSupported?: boolean
+  /** Present and true once Revolut ended the session: daily syncs wait for a new sign-in. */
+  expired?: boolean
 }
 
 export interface RevolutWebviewStartResponse {

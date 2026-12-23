@@ -61,7 +61,8 @@ the sidecar's `/progress` and relays phase/countdown/count — and once discover
 - **Sync tab / Revolut's row in the Sync dialog** is automatic: it refreshes imported accounts and auto-adds new pockets, confirming
   with `voluntary:false` (a trash-deleted account is NOT resurrected). Deletion happens only via the trash
   icon — never by deselecting. The scheduler and "Sync all" use the synchronous `sync(...)` path
-  with `allowLogin=false`, so they never wait for a phone approval.
+  with `allowLogin=false`, so they never wait for a phone approval. Once the session is refused, or missing on this
+  computer, they stop asking (`revolut_session.expires_at`), and the status says `expired`, until the member signs in again.
 
 Auth (established by live recon): the retail API needs the httpOnly session cookie (kept in the
 Camoufox profile) **plus** header `x-device-id` (= the JS-readable `revo_device_id` cookie) +

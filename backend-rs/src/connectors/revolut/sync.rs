@@ -212,6 +212,8 @@ pub struct StatusResponse {
     /// Present and `true` only on Picsou Desktop where native OS WebView login is available.
     pub webview_login_supported: Option<bool>,
     pub session_saved: Option<bool>,
+    /// Present and `true` once a sync found no session Revolut accepts, until the member signs in.
+    pub expired: Option<bool>,
 }
 
 #[derive(Debug, crate::db::DbFromRow)]
@@ -222,6 +224,8 @@ pub(super) struct SessionRow {
     remember_credentials: bool,
     updated_at: DateTime<Utc>,
     last_synced_at: Option<DateTime<Utc>>,
+    /// When a sync found no session that Revolut accepts. A sign-in clears it.
+    expires_at: Option<DateTime<Utc>>,
 }
 
 async fn find_session<'e>(
@@ -229,7 +233,7 @@ async fn find_session<'e>(
     member_id: i64,
 ) -> sqlx::Result<Option<SessionRow>> {
     crate::db::query_as(
-        "SELECT id, credentials_enc, remember_credentials, updated_at, last_synced_at, webview_session_enc FROM revolut_session \
+        "SELECT id, credentials_enc, remember_credentials, updated_at, last_synced_at, expires_at, webview_session_enc FROM revolut_session \
          WHERE member_id = $1 ORDER BY id LIMIT 1",
     )
     .bind(member_id)
@@ -521,7 +525,8 @@ pub async fn confirm_sync(
         // A profile read has no pending credentials. Keep the original
         // ciphertext, just as when the confirmation window has elapsed.
         let touched = crate::db::query(
-            "UPDATE revolut_session SET last_synced_at = $2, updated_at = $2 WHERE member_id = $1",
+            "UPDATE revolut_session SET last_synced_at = $2, updated_at = $2, expires_at = NULL \
+             WHERE member_id = $1",
         )
         .bind(member_id)
         .bind(state.clock.now())
@@ -649,7 +654,7 @@ async fn apply_post_sync_session_state(
         Some(session) => {
             crate::db::query(
                 "UPDATE revolut_session SET credentials_enc = $2, remember_credentials = $3, \
-                 last_synced_at = $4, updated_at = $4 WHERE id = $1",
+                 last_synced_at = $4, updated_at = $4, expires_at = NULL WHERE id = $1",
             )
             .bind(session.id)
             .bind(&credentials_enc)
@@ -932,7 +937,7 @@ async fn ensure_session_row(
         Some(session) => {
             // A new sign-in replaces the previous grant, including when the
             // member unchecks the box or no reusable session was available.
-            crate::db::query("UPDATE revolut_session SET updated_at = $2, webview_session_enc = $3 WHERE id = $1 AND member_id = $4")
+            crate::db::query("UPDATE revolut_session SET updated_at = $2, webview_session_enc = $3, expires_at = NULL WHERE id = $1 AND member_id = $4")
                 .bind(session.id)
                 .bind(now)
                 .bind(&encrypted)
@@ -1203,6 +1208,7 @@ pub async fn get_status(state: &AppState, member_id: i64) -> AppResult<StatusRes
                 .as_ref()
                 .is_some_and(|s| s.webview_session_enc.is_some())
         }),
+        expired: session.as_ref().and_then(|s| s.expires_at).map(|_| true),
         last_synced_at: session.and_then(|s| s.last_synced_at),
         webview_login_supported: is_desktop.then_some(true),
     })
@@ -1265,6 +1271,10 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
             return result(SyncStatus::Failed, "Unexpected sync error");
         }
     };
+    // Asking again would open the browser every day for a session only the member can replace.
+    if session.expires_at.is_some() {
+        return SourceSyncResult::from_sync_exception(SOURCE, Some("SESSION_EXPIRED"), None);
+    }
     // The accounts the member is choosing from come from the same browser profile.
     let progress = &state.connectors.seams.revolut_progress;
     if progress.status(member_id, state.clock.now()).running {
@@ -1289,11 +1299,18 @@ async fn resync_session(state: &AppState, member_id: i64, session: SessionRow) -
         Ok(false) => result(SyncStatus::Skipped, "Session changed during sync"),
         Err(JobError::Sync(error)) => {
             record_failure(state, member_id, stage, &error).await;
+            let outcome =
+                SourceSyncResult::from_sync_exception(SOURCE, error.code(), Some(&error.message));
+            if outcome.status == SyncStatus::NeedsReauth
+                && let Err(e) = mark_expired(state, &session).await
+            {
+                tracing::warn!("Could not mark the Revolut session of member {member_id}: {e}");
+            }
             tracing::warn!(
                 "Revolut scheduled sync failed for member {member_id} (code={})",
                 error.code().unwrap_or("null")
             );
-            SourceSyncResult::from_sync_exception(SOURCE, error.code(), Some(&error.message))
+            outcome
         }
         Err(other) => {
             history::record(
@@ -1310,6 +1327,19 @@ async fn resync_session(state: &AppState, member_id: i64, session: SessionRow) -
             result(SyncStatus::Failed, "Unexpected sync error")
         }
     }
+}
+
+/// Unless the member signed in again meanwhile.
+async fn mark_expired(state: &AppState, session: &SessionRow) -> sqlx::Result<()> {
+    crate::db::query(
+        "UPDATE revolut_session SET expires_at = $1 WHERE id = $2 AND updated_at = $3",
+    )
+    .bind(state.clock.now())
+    .bind(session.id)
+    .bind(session.updated_at)
+    .execute(&state.db)
+    .await?;
+    Ok(())
 }
 
 /// False when a disconnection or a newer sign-in replaced the session meanwhile: nothing is written.

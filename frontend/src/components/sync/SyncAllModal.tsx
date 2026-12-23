@@ -580,7 +580,9 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
       id: REVOLUT_CONNECTION_ID,
       providerType: 'revolut',
       name: 'Revolut',
-      status: revolutReady ? 'active' : 'SESSION_EXPIRED',
+      status: !revolutReady ? 'SESSION_EXPIRED' : revolutStatus?.expired ? 'SIGN_IN' : 'active',
+      // On a server the row's own button can send the saved login. The desktop app has none.
+      needsReauth: revolutStatus?.expired === true && revolutStatus.webviewLoginSupported === true,
       lastSyncedAt: revolutAccount?.lastSyncedAt ?? revolutStatus?.lastSyncedAt ?? null,
     })
   }
@@ -602,9 +604,7 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     const readSince = connection.lastSyncedAt !== null
       && Date.parse(connection.lastSyncedAt) >= Date.parse(round.startedAt)
     if (readSince || !['active', 'CONNECTED'].includes(connection.status)) continue
-    const outcomes = stepsOf(connection.providerType).map(step => step.outcome)
-    if (outcomes.includes('NEEDS_REAUTH')) connection.status = 'SIGN_IN'
-    else if (outcomes.includes('FAILED')) connection.status = 'FAILED'
+    if (stepsOf(connection.providerType).some(step => step.outcome === 'FAILED')) connection.status = 'FAILED'
   }
 
   const clearRowErrorById = useCallback((id: string) => {
@@ -825,9 +825,10 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
   }, [trStatus?.isActive, revolutReady, syncInPlace, navigate, onOpenChange])
 
   // The rows "Sync all" can refresh without the member. The others keep their own button and never
-  // spin: a row that owns a surface (`ownTab`), or TR without a session (inline auth).
+  // spin: a row that owns a surface (`ownTab`), TR without a session (inline auth) or Revolut once
+  // its session expired.
   const isBatchSyncable = useCallback((c: SyncConnection) =>
-    !c.retryStatus && !ownTab(c, revolutReady) &&
+    !c.retryStatus && !ownTab(c, revolutReady) && c.status !== 'SIGN_IN' &&
     !(c.providerType === 'bank' && c.needsReauth) &&
     !(c.providerType === 'tr' && !trStatus?.isActive)
   , [trStatus?.isActive, revolutReady])

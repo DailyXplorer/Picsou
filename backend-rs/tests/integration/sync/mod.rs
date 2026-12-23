@@ -7,6 +7,7 @@ mod finary;
 mod ibkr;
 mod louve;
 mod member_sync;
+mod ninety_days;
 mod simplefin;
 
 async fn rule(app: &picsou::testing::TestApp, member: i64, kind: &str, pattern: &str) -> i64 {
