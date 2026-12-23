@@ -1,6 +1,6 @@
 # Feature: Bank Sync
 
-> Last updated: 2026-12-21
+> Last updated: 2026-12-22
 
 > **Status (1.3.0).** Enable Banking is the only provider. The Powens adapter of
 > the Java backend was experimental and untested, and was not carried over to the
@@ -178,8 +178,13 @@ Within the candidates, the adapter prefers the following
 5. `CLAV`, closing available.
 
 Exception: when the selected `CLBD` is exactly zero and the same candidates hold exactly one
-non-zero `ITAV`, that `ITAV` is used instead, because some banks send a zero `CLBD` placeholder
-(#1159). A zero `CLBD` with no non-zero `ITAV`, or with several, is kept.
+non-zero `ITAV`, the `CLBD` can be a placeholder some banks send (#1159) and the next balance in
+this order is used: `XPCD`, then `ITBD`, zero included since they count no credit, then that `ITAV`.
+A zero `CLBD` with no non-zero `ITAV`, with several, or with two balances of the type to use, is
+kept. So is the zero of an account whose `ITAV` is exactly its declared `credit_limit` (the whole
+authorised overdraft of an empty account), and the zero of a `CARD` in the fallback path, whose `ITAV`
+is the credit left (#1443). Any other `ITAV` is used: nothing in the answer says whether it counts an
+overdraft, and a zero would hide the member's money.
 
 Other or missing types have lower priority. For shared or unproven responses, when the
 description is missing, shared, or matches no balance, fallback first excludes entries
@@ -284,6 +289,12 @@ Live bank behavior remains unverified.
 The Enable Banking picker ignores case and accents. For example, `credit agricole`
 finds regional entries spelled `Crédit Agricole`. The first 30 distinct results keep
 their original names and IDs. Logo and consent lookups still use the catalog spelling.
+
+**N26: pick Germany to get the Spaces.** For the same N26 customer, opened in France, Enable Banking's
+France entry (`N26::FR::personal`) shares the account with an IBAN alone, and its Germany entry the
+Spaces too, which have none (#921). Picsou only receives what the session lists, so the picker says it
+under the France entry when Germany is among the countries. Whether Enable Banking or N26 makes the
+difference is not known, and the other countries have not been compared.
 
 Bank search is not restricted to France — `GET /api/sync/institutions?query=...&country=CC` accepts any ISO 3166-1 alpha-2 code, and `GET /api/sync/countries` lists what the active provider actually supports. It has its **own** rate-limit bucket, separate from `POST /api/sync/initiate`'s (`SyncController.checkSyncRateLimit` keys buckets by `ip + endpoint name`) — sharing one bucket would let a passive, auto-fetched read (the picker populating on every "Add Account" open) exhaust the budget meant for an explicit user action like connecting a bank. The frontend's `BankCountrySelect` (`frontend/src/components/shared/BankCountrySelect.tsx`) populates its options live from that endpoint rather than a hardcoded list, so it never drifts from real coverage; it snaps back to the first available option if the current selection isn't in the loaded list (e.g. a provider without France coverage), and a visible error — while staying functional on the France-only fallback — is shown whenever it's genuinely stuck there (in bank search, `InstitutionSearch` passes `silentFallback` to the select and renders that error full-width below the search row, since the narrow select column wrapped it): the request failed, *or* it succeeded but came back empty (both cases are indistinguishable from "no other countries exist" without an explicit message). That error is intentionally **not** shown just because a background refetch failed while good data from a prior fetch is still being rendered — the message would then be false ("showing France only" while the full list is on screen). `BankConnectorPort.DEFAULT_COUNTRY` ("FR") is the single named fallback used by the controller's `@RequestParam defaultValue` and by every caller that needs a concrete country — previously this was scattered across independent `"FR"` string literals, one of which could silently mis-resolve a bank with a blank country field.
 
@@ -404,8 +415,9 @@ or starting an import. This UI does not schedule imports or replay credentials.
 
 Linxea, Sofidy and Euro-Information keep the original login deadline while
 checking a code or approval. If that deadline passes before a retry can be
-saved, the same request returns `AUTH_ATTEMPT_EXPIRED` (410). A full store
-still reports the connector's temporary error (503).
+saved, the same request returns `AUTH_ATTEMPT_EXPIRED` (410); so does a Linxea
+login that is cancelled meanwhile, the only one of the three with a cancel
+route. A full store still reports the connector's temporary error (503).
 
 Linxea checks the page count and item count across the entire portfolio read.
 If either changes, the import fails with `PORTFOLIO_INCOMPLETE` so a partial
@@ -442,6 +454,32 @@ timeline after each approval. The interval from sign-in to the last success
 is a lower bound. The first refusal supplies an upper bound. An outage, an
 incomplete snapshot or a missed schedule supplies neither. No extra bank
 requests, browser exports or credentials are needed for this observation.
+
+#### Removing a connection while its connector works
+
+Disconnecting, or deleting the last account of a connection, wins over a login the bank is
+still answering or that waits for a code: that login ends with `AUTH_ATTEMPT_EXPIRED` and stores
+nothing.
+`connectors/sidecar/removals.rs` counts the removals per bank and member; `SyncTemplate::sign_in`
+reads the count before the bank is asked and `replace_and_queue` compares it last, just before the
+commit. When the bank asks for a code, `wait_for_code` keeps that first count for the request that
+brings the code. DEGIRO, which has its own table, uses the same count and answers without an error
+code. A removal records itself before its `DELETE`, never between that comparison and the commit
+(`Removals::storing`): either the login stores nothing, or the `DELETE` finds what it stored. BNP
+Paribas, La Banque Postale, Crédit Mutuel, CIC and Natixis keep a login attempt between two requests
+and drop that attempt instead.
+
+A sync locks its connection's row, then writes the accounts. Some lock the family member before
+both: Yomoni, Louve, Interactive Brokers, and the connectors built with
+`SyncTemplate::new(.., true)`. An account deletion takes the same locks in the same order
+(`ConnectionRemoval::lock_connection`, `ledger/locks.rs`), otherwise PostgreSQL ends one of the
+two as a deadlock.
+
+Connections made with a token or an API key (Wise, SimpleFIN, the crypto exchanges) have no login,
+but follow the same two rules: `Removals::commit_unless_removed` stores the connection only if it
+was not removed since the provider was asked, and their syncs lock the connection before the
+accounts. A sync that finds its connection gone writes nothing. Both cases answer 422 without an
+error code.
 
 #### Starting an employee savings connector
 
@@ -496,6 +534,20 @@ Wise, IBKR and SimpleFIN share a stored-connection check. An explicit
 `REAUTH_REQUIRED` status stops scheduled retries. A temporary error leaves the
 next attempt eligible. A failed status lookup offers to check again.
 
+#### One sync at a time per connection
+
+A click, the daily job and an MCP call can meet. For a sidecar bank, the queued or
+running job in its session row covers them all. For the others, the second request
+[joins the running sync](../decisions/2026-12-23-one-sync-per-connection.md) and gets
+its answer (`backend-rs/src/sync/flight.rs`). The key is the source and the member, plus
+the consent for Enable Banking and the platform for crypto exchanges, so one bank never
+waits for another. A new connector read directly wraps its import in `flights.join`.
+
+- A new sign-in releases the key: a sync asked afterwards uses the new access.
+- Revolut's daily read answers "queued" while the member is choosing accounts, because
+  both use one browser profile. A read whose session was replaced or removed meanwhile
+  writes nothing and counts as skipped, not as a refusal by the bank.
+
 #### Sync history
 
 Open **Sync** and select **History**. **All** shows the newest 30 observations
@@ -518,6 +570,39 @@ Picsou keeps the [last 30 events per connector](../decisions/2026-12-22-sync-his
 in the instance database. Clearing the history affects only the current member
 and leaves accounts, transactions and sign-ins in place. A later sync can add
 new events. Diagnostics do not cause any extra bank requests.
+
+#### How long a connection lasts
+
+Thirty events cover a few weeks at most, so [each connection is also summed
+up](../decisions/2026-12-23-connection-continuity.md) for 200 days
+(`backend-rs/src/sync/continuity.rs`). Choose a connector in **History** to see
+its table. Enable Banking has one table per bank.
+
+- A connection runs from a sign-in to the next one, or to its removal. Its
+  duration stops at the last successful sync: the bank may have ended the
+  session at any time between that sync and the refusal.
+- An interruption is a refusal that needs the member. An outage is not one, and
+  neither is a connection the member removed. A refusal followed by a good read
+  with the same session is taken back.
+- Picsou records when it runs (`app_run`, one beat every five minutes). A day it
+  was off counts as "off", never as a day the bank refused. A computer asleep
+  sends no beat either.
+- The cause comes from the error code alone. A session the bank revoked early and
+  one that reached its term give the same answer, so both read as refused by the bank.
+
+The integration tests replay 7, 31 and 90 days with simulated banks. They check
+what Picsou makes of an answer. They say nothing about how long a real bank keeps
+a session: only the table of a running instance does.
+
+| Access | Sources | Kept between syncs | Known end | Ends for good when |
+| --- | --- | --- | --- | --- |
+| Consent | Enable Banking | Provider session | Announced by the provider | The consent ends or is revoked |
+| Token or key | Wise, SimpleFIN, IBKR, crypto exchanges | The token as given | None announced | The member revokes it or it is refused |
+| Renewed session | BNP Paribas and Hello bank!, Caisse d'Épargne, Banque Populaire, Natixis, La Première Brique, American Express, La Banque Postale, Bricks, Yomoni, Louve Invest | The latest state the bank returned | None announced | The bank refuses the state |
+| Session with a saved login | American Express, BoursoBank, CIC, CMES, CORUM | Session, encrypted login | None announced | The bank asks for a second factor |
+| Browser profile | Revolut | The sidecar's profile | None announced | The bank refuses the profile; a scheduled sync never signs in |
+| Stored session | Trade Republic, DEGIRO, Fortuneo, Amundi, Bourse Direct, Sofidy | Session | None announced | The bank refuses the session |
+| Public address | Wallets | Nothing secret | None | Never |
 
 #### Registering a connector for background sync
 
@@ -1016,7 +1101,7 @@ Because the text fields (Application ID + Redirect URI) live in Postgres while t
   needs one successful read with this identifier before the uid changes.
   Without a reliable match a new account can still appear. The feature
   cannot import a passbook the bank does not share.
-  PostgreSQL V177 and SQLite V24 add the optional digest and deadline.
+  PostgreSQL V179 and SQLite V26 add the optional digest and deadline.
 - **A business bank in the list can still fail at authorization**: Enable Banking
   lets an ASPSP declare `required_psu_headers` that must accompany `/auth`.
   Picsou does not send them, so a business bank may now be *findable* yet fail
@@ -1044,7 +1129,7 @@ Because the text fields (Application ID + Redirect URI) live in Postgres while t
 - `SyncControllerTest` -- `GET /countries` returns the service result; rate-limit-exceeded returns 429 without calling the service; `/countries` and `/initiate` use independent buckets
 - `ReportConnectorIssueButton.test.tsx` (frontend) -- prefilled GitHub URL contains only connector id, typed error code, app version, and runtime; free-text bank errors and PII are dropped; dialog shows exact prefilled text with no network calls; hidden in demo mode; wired on sidecar panels and Enable Banking failed rows
 - `BankCountrySelect.test.tsx` (frontend) -- loading fallback (no error shown), live options with default-country-first ordering, `onChange` on selection, visible error on a failed fetch with no prior data, visible error on an empty-but-successful response, error suppressed when stale-but-real data is still shown during a failed background refetch, snap-to-first-available when the current value isn't in the loaded list
-- `InstitutionSearch.test.tsx` (frontend) -- the not-configured notice replaces the countries error and the search error (admin link, member wording), a transient countries error is rendered full-width, the restricted-mode note shows to an administrator only, and an empty search says no bank of that name serves the country
+- `InstitutionSearch.test.tsx` (frontend) -- the not-configured notice replaces the countries error and the search error (admin link, member wording), a transient countries error is rendered full-width, the restricted-mode note shows to an administrator only, an empty search says no bank of that name serves the country, and N26's France entry names Germany for the Spaces
 - `BankSyncTab.test.tsx` (frontend) -- back from the bank, only the accounts it shared are listed with their switches, and Done goes to Accounts; a failed return clears with Retry; an expired consent offers Reconnect only; the restricted-mode explanation goes to the administrator
 - `AdminControllerTest` -- `getSettings` reads the resolved provider; `updateEnableBanking` delegates the 2-arg writer
 - `IntegrationsServiceTest` -- `isEffectivelyEnabled` = stored flag OR detected config (env/DB/session presence)

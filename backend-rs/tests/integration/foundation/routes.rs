@@ -48,6 +48,7 @@ const FRAMEWORK_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/sync/plan"),
     ("GET", "/api/sync/history"),
     ("DELETE", "/api/sync/history"),
+    ("GET", "/api/sync/continuity"),
     ("POST", "/api/admin/settings/ai/models"),
     ("GET", "/api/accounts/deleted"),
     ("GET", "/api/accounts/holdings"),
@@ -68,6 +69,9 @@ const FRAMEWORK_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/api/bricks/session"),
     ("PUT", "/api/amex/auto-reconnect"),
     ("DELETE", "/api/amex/auto-reconnect"),
+    // The Linxea connector (#1134), written after the Java backend (status route lands with the
+    // schema plumbing to satisfy the SidecarBank::ALL status invariant).
+    ("GET", "/api/linxea/status"),
 ];
 
 /// Spring and axum share the {name} syntax; a regex constraint ({id:\d+}) and the variable name

@@ -12,6 +12,7 @@ import {
   formatPercent,
   formatQuantity,
   formatSince,
+  formatSpan,
   freshnessLevel,
   getCachedDateTimeFormat,
   getCachedNumberFormat,
@@ -536,6 +537,22 @@ describe('Intl formatter & locale caches', () => {
       timeZone: 'UTC',
     })
     expect(formatter.format(new Date('2026-07-31T00:00:00Z'))).toBe('31/07/2026')
+  })
+})
+
+describe('formatSpan', () => {
+  const from = '2026-03-01T08:00:00Z'
+  const plain = (to: string) => formatSpan(from, to, 'fr-FR')?.replace(/[\u00a0\u202f]/g, ' ')
+
+  it('keeps the two largest units', () => {
+    expect(plain('2026-03-13T12:40:00Z')).toBe('12 j 4 h')
+    expect(plain('2026-03-01T11:20:00Z')).toBe('3 h 20 min')
+    expect(plain('2026-03-03T08:30:00Z')).toBe('2 j')
+  })
+
+  it('says nothing under a minute or backwards', () => {
+    expect(formatSpan(from, '2026-03-01T08:00:59Z')).toBeNull()
+    expect(formatSpan(from, '2026-02-28T08:00:00Z')).toBeNull()
   })
 })
 

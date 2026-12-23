@@ -407,7 +407,9 @@ async fn build_preview(
 }
 
 /// A wallet matches the same IBAN and currency first (the Enable Banking sub-account it
-/// duplicates); pockets and vaults have no IBAN and match on their external id alone.
+/// duplicates); pockets and vaults have no IBAN and match on their external id alone. Wallets of
+/// several currencies share one IBAN, and an account converted to a peer loan keeps it while its
+/// currency becomes EUR: kept by hand, it does not stand for the EUR wallet.
 async fn find_active_account(
     conn: &mut DbHandle<'_>,
     data: &RevolutAccountData,
@@ -421,6 +423,7 @@ async fn find_active_account(
             member_id,
         )
         .await?
+        && !account.is_kept_by_hand()
     {
         return Ok(Some(account));
     }
@@ -595,6 +598,7 @@ async fn persist_selected(
     categorization: &CategorizationContext,
 ) -> AppResult<usize> {
     let transfer_legs = verified_transfer_legs(discovered);
+    detach_pockets_of_kept_wallets(&mut *conn, member_id, state.clock.now()).await?;
     chosen.sort_by_key(|d| d.parent_external_id.is_some());
     let mut account_ids: HashMap<Option<&str>, i64> = HashMap::new();
     let mut updated = 0;
@@ -704,6 +708,29 @@ fn apply_existing_update(
     }
 }
 
+/// Totals leave a pocket out because its wallet carries the sum. A wallet the member keeps by hand no
+/// longer does: its pockets count on their own, whether or not this import selected the wallet.
+async fn detach_pockets_of_kept_wallets(
+    conn: &mut DbHandle<'_>,
+    member_id: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    for wallet in accounts::find_all_by_member(&mut *conn, member_id).await? {
+        if wallet.is_kept_by_hand() {
+            crate::db::query(
+                "UPDATE account SET parent_account_id = NULL, updated_at = $3 \
+                 WHERE parent_account_id = $1 AND provider = $2",
+            )
+            .bind(wallet.id)
+            .bind(PROVIDER)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Dedups a wallet against the Enable Banking sub-account of the same IBAN and currency, and never
 /// resurrects an account the member deleted. Returns the account id, None when skipped.
 async fn upsert_account(
@@ -719,6 +746,7 @@ async fn upsert_account(
     let now = state.clock.now();
     let existing = find_active_account(&mut *conn, data, member_id).await?;
     let account = match existing {
+        Some(account) if accounts::kept_by_hand(&account, PROVIDER) => return Ok(None),
         Some(mut account) => {
             apply_existing_update(&mut account, data, &currency, parent_account_id, now);
             accounts::update(&mut *conn, &account, now).await?
@@ -1237,12 +1265,28 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
             return result(SyncStatus::Failed, "Unexpected sync error");
         }
     };
+    // The accounts the member is choosing from come from the same browser profile.
+    let progress = &state.connectors.seams.revolut_progress;
+    if progress.status(member_id, state.clock.now()).running {
+        return result(SyncStatus::Queued, "Import already in progress");
+    }
+    let app = state.clone();
+    let sync = async move { resync_session(&app, member_id, session).await };
+    let flights = &state.sync.flights;
+    flights
+        .join(Connector::Revolut.into(), member_id, 0, sync)
+        .await
+}
+
+async fn resync_session(state: &AppState, member_id: i64, session: SessionRow) -> SourceSyncResult {
     let mut stage = Stage::Read;
     match unattended_sync(state, member_id, &session, &mut stage).await {
-        Ok(()) => {
+        Ok(true) => {
             history::record(state, member_id, Connector::Revolut, None, Event::Synced).await;
             result(SyncStatus::Synced, "")
         }
+        // The bank refused nothing: no failure to keep, and nobody to ask to sign in again.
+        Ok(false) => result(SyncStatus::Skipped, "Session changed during sync"),
         Err(JobError::Sync(error)) => {
             record_failure(state, member_id, stage, &error).await;
             tracing::warn!(
@@ -1268,12 +1312,13 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
     }
 }
 
+/// False when a disconnection or a newer sign-in replaced the session meanwhile: nothing is written.
 async fn unattended_sync(
     state: &AppState,
     member_id: i64,
     session: &SessionRow,
     stage: &mut Stage,
-) -> Result<(), JobError> {
+) -> Result<bool, JobError> {
     let access = if webview_supported(state) {
         Access::Desktop(session)
     } else {
@@ -1305,10 +1350,7 @@ async fn unattended_sync(
     .execute(&mut tx)
     .await?;
     if updated.rows_affected() != 1 {
-        return Err(JobError::Sync(SyncError::with_code(
-            "SESSION_EXPIRED",
-            "SESSION_EXPIRED",
-        )));
+        return Ok(false);
     }
     let all: Vec<&RevolutAccountData> = harvested.iter().collect();
     persist_selected(
@@ -1329,7 +1371,7 @@ async fn unattended_sync(
         state.clock.now(),
     )
     .await;
-    Ok(())
+    Ok(true)
 }
 
 fn result(status: SyncStatus, message: &str) -> SourceSyncResult {

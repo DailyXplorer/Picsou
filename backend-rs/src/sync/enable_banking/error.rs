@@ -16,7 +16,7 @@ pub struct SyncError {
 
 /// A failure of an Enable Banking operation: a SyncException, or anything else Java would let
 /// propagate (a database error, an unreadable key file, a malformed amount).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum EbError {
     Sync(SyncError),
     Other(AppError),

@@ -3,6 +3,7 @@
 use crate::db::AsDbHandle;
 use crate::db::DbHandle;
 use crate::sync::{
+    continuity,
     history::{self, Event, Stage},
     member_sync::Source,
 };
@@ -162,6 +163,7 @@ async fn complete_connection_inner(
         state.clock.now(),
     )
     .await?;
+    continuity::signed_in(state, target, Source::EnableBanking, requisition.id).await;
     match link_session(state, requisition.clone(), &session_id).await {
         Ok(responses) => Ok(responses),
         Err(e) if e.is_expired() => Err(e),
@@ -180,7 +182,7 @@ async fn complete_connection_inner(
             if let Some(code) = persisted_code {
                 report(
                     state,
-                    requisition.member_id,
+                    &requisition,
                     Event::Failed(Stage::Collection, Some(code)),
                 )
                 .await;
@@ -241,7 +243,7 @@ async fn link_session(
     requisition.last_synced_at = Some(now);
     requisitions::save(&mut tx, &requisition, now).await?;
     tx.commit().await?;
-    report(state, requisition.member_id, Event::Synced).await;
+    report(state, &requisition, Event::Synced).await;
     detect_recurring(state, requisition.member_id).await;
     back_propagate_history(state, requisition.member_id).await;
     tracing::info!(
@@ -276,8 +278,9 @@ pub async fn all_requisitions(state: &AppState, member_id: i64) -> AppResult<Vec
     Ok(rows)
 }
 
-async fn report(state: &AppState, member: i64, event: Event<'_>) {
-    history::record(state, member, Source::EnableBanking, None, event).await;
+async fn report(state: &AppState, req: &Requisition, event: Event<'_>) {
+    let source = Source::EnableBanking;
+    history::record_at(state, req.member_id, source, req.id, None, event).await;
 }
 
 /// All entry points honour the same deadline. A missing date never invents
@@ -318,7 +321,7 @@ async fn read_consent(state: &AppState, req: &mut Requisition) -> Result<Fetched
             EbError::Sync(e) => e.code,
             EbError::Other(_) => None,
         };
-        report(state, req.member_id, Event::Failed(Stage::Read, code)).await;
+        report(state, req, Event::Failed(Stage::Read, code)).await;
     }
     result
 }
@@ -329,7 +332,24 @@ pub async fn retry_sync(
     id: i64,
     member_id: i64,
 ) -> Result<Vec<serde_json::Value>, EbError> {
-    connector::with_member_scope(member_id, retry_sync_inner(state, id, member_id)).await
+    let app = state.clone();
+    let retry = async move { retry_sync_inner(&app, id, member_id).await };
+    one_at_a_time(state, id, member_id, retry).await
+}
+
+/// A retry, a refresh and the daily sync of one consent never read the bank together: the provider
+/// counts each read against a small daily quota.
+async fn one_at_a_time(
+    state: &AppState,
+    id: i64,
+    member_id: i64,
+    sync: impl Future<Output = Result<Vec<serde_json::Value>, EbError>> + Send + 'static,
+) -> Result<Vec<serde_json::Value>, EbError> {
+    let scoped = connector::with_member_scope(member_id, sync);
+    let flights = &state.sync.flights;
+    flights
+        .join(Source::EnableBanking, member_id, id, scoped)
+        .await
 }
 
 async fn retry_sync_inner(
@@ -370,7 +390,7 @@ async fn retry_sync_inner(
             );
             report(
                 state,
-                member_id,
+                &req,
                 Event::Failed(Stage::Collection, Some(error::NO_ACCOUNTS)),
             )
             .await;
@@ -395,7 +415,7 @@ async fn retry_sync_inner(
     req.last_synced_at = Some(now);
     requisitions::save(&mut tx, &req, now).await?;
     tx.commit().await?;
-    report(state, req.member_id, Event::Synced).await;
+    report(state, &req, Event::Synced).await;
     detect_recurring(state, member_id).await;
     back_propagate_history(state, member_id).await;
     tracing::info!(
@@ -483,7 +503,7 @@ async fn current_consents(
             requisitions::mark_expired(&state.db, &row, now).await?;
             report(
                 state,
-                row.member_id,
+                &row,
                 Event::Failed(Stage::Session, Some(error::EXPIRED)),
             )
             .await;
@@ -562,24 +582,8 @@ pub async fn resync_all_reporting(state: &AppState, member_id: i64) -> SourceSyn
         );
     }
     let mut had_failure = false;
-    for mut req in linked {
-        if let Err(e) = resync_one(state, &mut req).await {
-            if e.is_expired() {
-                had_failure = true;
-                continue;
-            }
-            req.status = RequisitionStatus::Failed;
-            req.error_code = None;
-            if let Err(save) = requisitions::save(&state.db, &req, state.clock.now()).await {
-                tracing::warn!("Could not mark requisition #{} failed: {save}", req.id);
-            }
-            tracing::warn!(
-                "Auto-resync failed for {}: {}",
-                req.institution_name.as_deref().unwrap_or("null"),
-                e.message()
-            );
-            had_failure = true;
-        }
+    for req in linked {
+        had_failure |= resync_one(state, req).await.is_err();
     }
     if had_failure {
         return result(SOURCE, SyncStatus::Failed, "One or more syncs failed");
@@ -587,12 +591,36 @@ pub async fn resync_all_reporting(state: &AppState, member_id: i64) -> SourceSyn
     result(SOURCE, SyncStatus::Synced, "")
 }
 
-async fn resync_one(state: &AppState, req: &mut Requisition) -> Result<(), EbError> {
-    let member_id = req.member_id;
-    connector::with_member_scope(member_id, resync_one_inner(state, req)).await
+async fn resync_one(
+    state: &AppState,
+    mut req: Requisition,
+) -> Result<Vec<serde_json::Value>, EbError> {
+    let (app, id, member_id) = (state.clone(), req.id, req.member_id);
+    let resync = async move {
+        let result = resync_one_inner(&app, &mut req).await;
+        if let Err(e) = &result
+            && !e.is_expired()
+        {
+            req.status = RequisitionStatus::Failed;
+            req.error_code = None;
+            if let Err(save) = requisitions::save(&app.db, &req, app.clock.now()).await {
+                tracing::warn!("Could not mark requisition #{} failed: {save}", req.id);
+            }
+            tracing::warn!(
+                "Auto-resync failed for {}: {}",
+                req.institution_name.as_deref().unwrap_or("null"),
+                e.message()
+            );
+        }
+        result
+    };
+    one_at_a_time(state, id, member_id, resync).await
 }
 
-async fn resync_one_inner(state: &AppState, req: &mut Requisition) -> Result<(), EbError> {
+async fn resync_one_inner(
+    state: &AppState,
+    req: &mut Requisition,
+) -> Result<Vec<serde_json::Value>, EbError> {
     ensure_logo_url(state, req).await;
     let data = match read_consent(state, req).await? {
         FetchedBalances::Accounts(data, _) if !data.is_empty() => data,
@@ -603,25 +631,25 @@ async fn resync_one_inner(state: &AppState, req: &mut Requisition) -> Result<(),
             mark_retryable_if_empty(req, &[], "resync");
             requisitions::save(&mut tx, req, state.clock.now()).await?;
             tx.commit().await?;
-            return Ok(());
+            return Ok(Vec::new());
         }
     };
     let asked = ask_first(state, &data, req.member_id, &req.requisition_id).await?;
     let mut tx = state.db.begin().await?;
-    upsert_all(state, &mut tx.as_handle(), &data, req, asked).await?;
+    let responses = upsert_all(state, &mut tx.as_handle(), &data, req, asked).await?;
     let now = state.clock.now();
     req.error_code = None;
     req.last_synced_at = Some(now);
     requisitions::save(&mut tx, req, now).await?;
     tx.commit().await?;
-    report(state, req.member_id, Event::Synced).await;
+    report(state, req, Event::Synced).await;
     detect_recurring(state, req.member_id).await;
     tracing::info!(
         "Auto-resync OK for {}: {} accounts",
         req.institution_name.as_deref().unwrap_or("null"),
         data.len()
     );
-    Ok(())
+    Ok(responses)
 }
 
 fn result(source: &str, status: SyncStatus, message: &str) -> SourceSyncResult {
@@ -706,7 +734,7 @@ async fn resync_latest(
     member_id: i64,
     institution_id: &str,
 ) -> Result<Vec<serde_json::Value>, EbError> {
-    let mut req = requisitions::find_by_status_member_and_institution(
+    let req = requisitions::find_by_status_member_and_institution(
         &state.db,
         RequisitionStatus::Linked,
         member_id,
@@ -716,6 +744,16 @@ async fn resync_latest(
     .into_iter()
     .next()
     .ok_or_else(|| EbError::sync("No linked session found to refresh."))?;
+    let (app, id) = (state.clone(), req.id);
+    let refresh = async move { refresh_consent(&app, req).await };
+    one_at_a_time(state, id, member_id, refresh).await
+}
+
+async fn refresh_consent(
+    state: &AppState,
+    mut req: Requisition,
+) -> Result<Vec<serde_json::Value>, EbError> {
+    let member_id = req.member_id;
     ensure_logo_url(state, &mut req).await;
     let data = match read_consent(state, &mut req).await? {
         FetchedBalances::Accounts(data, _) if !data.is_empty() => data,
@@ -737,7 +775,7 @@ async fn resync_latest(
     req.last_synced_at = Some(now);
     requisitions::save(&mut tx, &req, now).await?;
     tx.commit().await?;
-    report(state, req.member_id, Event::Synced).await;
+    report(state, &req, Event::Synced).await;
     detect_recurring(state, member_id).await;
     back_propagate_history(state, member_id).await;
     tracing::info!(

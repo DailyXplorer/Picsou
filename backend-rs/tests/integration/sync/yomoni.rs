@@ -3,6 +3,7 @@
 
 mod gate;
 
+use crate::connectors::support::{assert_left_alone, keep_by_hand};
 use gate::CognitoGate;
 use std::time::Duration;
 
@@ -492,6 +493,83 @@ async fn rotation_survives_an_incomplete_read_and_is_used_by_the_next_scheduled_
     assert_eq!(y.app.state.crypto.decrypt(&stored).unwrap(), "refresh-2");
 }
 
+/// Each refresh token works once: a click that meets the daily sync must not present it again.
+#[tokio::test]
+async fn a_click_during_the_daily_sync_shares_its_renewal_and_its_import() {
+    let (y, gate) = Yomoni::gated().await;
+    let (member_id, client) = y.member("alice").await;
+    y.stub_login("id-1", "refresh-1").await;
+    y.stub_portfolio("id-1", 150.0, 120.0, two_supports(100.0, 50.0))
+        .await;
+    assert_eq!(
+        connect(&client, "alice@example.com", "pw").await.status,
+        StatusCode::OK
+    );
+    y.cognito.reset().await;
+    y.pass_rate_limit();
+    y.stub_grant(
+        "refresh-1",
+        json!({"IdToken":"id-1", "RefreshToken":"refresh-2"}),
+    )
+    .await;
+
+    let both = async {
+        tokio::join!(
+            yomoni::resync_reporting(&y.app.state, member_id),
+            client.post("/api/yomoni/sync").send()
+        )
+    };
+    let ((daily, click), ()) = gate
+        .during(both, tokio::time::sleep(Duration::from_secs(1)))
+        .await;
+    assert_eq!(daily.status, SyncStatus::Synced);
+    assert_eq!(click.status, StatusCode::OK, "{}", click.text());
+    assert_eq!(y.cognito.received_requests().await.unwrap().len(), 1);
+    let events = client.get("/api/sync/history").send().await.json();
+    let count = |kind: &str| {
+        let events = events.as_array().unwrap();
+        events.iter().filter(|event| event["kind"] == kind).count()
+    };
+    // The sign-in imported once, and the shared sync once.
+    assert_eq!((count("renewed"), count("synced")), (1, 2), "{events}");
+}
+
+/// The gate holds the old sync until the click has its answer: a click that joined it would wait
+/// for ever.
+#[tokio::test]
+async fn a_sync_after_a_new_sign_in_never_waits_for_the_previous_access() {
+    let (y, gate) = Yomoni::gated().await;
+    let (member_id, client) = y.member("alice").await;
+    y.stub_login("id-1", "refresh-1").await;
+    y.stub_portfolio("id-1", 150.0, 120.0, two_supports(100.0, 50.0))
+        .await;
+    assert_eq!(
+        connect(&client, "alice@example.com", "pw").await.status,
+        StatusCode::OK
+    );
+    y.cognito.reset().await;
+    y.pass_rate_limit();
+    y.stub_login("id-2", "refresh-new").await;
+    y.stub_refresh("refresh-1", "id-1").await;
+    y.stub_refresh("refresh-new", "id-2").await;
+    y.stub_portfolio("id-2", 240.0, 180.0, two_supports(150.0, 90.0))
+        .await;
+
+    let (old, click) = gate
+        .during(yomoni::resync_reporting(&y.app.state, member_id), async {
+            let again = connect(&client, "alice@example.com", "pw").await;
+            assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+            y.pass_rate_limit();
+            client.post("/api/yomoni/sync").send().await
+        })
+        .await;
+    assert_eq!(click.status, StatusCode::OK, "{}", click.text());
+    assert_ne!(old.status, SyncStatus::Synced);
+    let (stored, _, status) = y.connection_row(member_id).await.unwrap();
+    assert_eq!(status, "CONNECTED");
+    assert_eq!(y.app.state.crypto.decrypt(&stored).unwrap(), "refresh-new");
+}
+
 #[tokio::test]
 async fn snapshot_write_failure_rolls_back_the_import_and_can_be_retried() {
     check_failed_write(false).await;
@@ -822,10 +900,12 @@ async fn overlapping_resync_cannot_clobber_newer_resync_status_or_token() {
     y.stub_portfolio("id-2", 210.0, 120.0, two_supports(110.0, 100.0))
         .await;
 
+    // Within one instance, sync A would share sync B: only another instance can overlap it.
+    let other = y.app.other_instance();
     let slow_sync_fut = client.post("/api/yomoni/sync").send();
     let fast_sync_meanwhile = async {
-        let fast = client.post("/api/yomoni/sync").send().await;
-        assert_eq!(fast.status, StatusCode::OK, "{}", fast.text());
+        let fast = yomoni::resync_reporting(&other, member_id).await;
+        assert_eq!(fast.status, SyncStatus::Synced, "{}", fast.message);
     };
     let (slow_res, ()) = gate.during(slow_sync_fut, fast_sync_meanwhile).await;
     assert_eq!(slow_res.status, StatusCode::CONFLICT);
@@ -898,10 +978,11 @@ async fn terminal_refresh_failure_invalidates_an_inflight_success() {
         .await;
     y.stub_portfolio("id-2", 220.0, 120.0, two_supports(120.0, 100.0))
         .await;
+    let other = y.app.other_instance();
     let revoked = async {
         assert_eq!(
-            client.post("/api/yomoni/sync").send().await.status,
-            StatusCode::UNPROCESSABLE_ENTITY
+            yomoni::resync_reporting(&other, member_id).await.status,
+            SyncStatus::NeedsReauth
         );
     };
     let (response, ()) = gate
@@ -912,4 +993,30 @@ async fn terminal_refresh_failure_invalidates_an_inflight_success() {
         y.connection_row(member_id).await.unwrap().2,
         "REAUTH_REQUIRED"
     );
+}
+
+#[tokio::test]
+async fn a_contract_the_member_keeps_by_hand_is_left_alone_while_still_listed() {
+    let y = Yomoni::start().await;
+    let (_, client) = y.member("alice").await;
+    y.stub_login("id-1", "refresh-1").await;
+    y.stub_portfolio("id-1", 150.0, 120.0, two_supports(100.0, 50.0))
+        .await;
+    assert_eq!(
+        connect(&client, "alice@example.com", "pw").await.status,
+        StatusCode::OK
+    );
+    let external_id = format!("yomoni_life_{CONTRACT_ID}");
+    keep_by_hand(&y.app, &client, &external_id).await;
+    y.stub_refresh("refresh-1", "id-1").await;
+
+    let synced = client.post("/api/yomoni/sync").send().await;
+
+    assert_eq!(synced.status, StatusCode::OK, "{}", synced.text());
+    assert_left_alone(&y.app, &external_id).await;
+
+    // The only contract is one kept by hand: signing in again still connects.
+    let again = connect(&client, "alice@example.com", "pw").await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    assert_left_alone(&y.app, &external_id).await;
 }

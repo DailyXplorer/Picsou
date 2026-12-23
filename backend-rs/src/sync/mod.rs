@@ -1,8 +1,10 @@
 //! Enable Banking, exchanges, wallets, IBKR, SimpleFIN, Wise, Louve, Finary sync (track T5).
 
+pub mod continuity;
 pub mod enable_banking;
 pub mod exchanges;
 pub mod finary;
+pub mod flight;
 pub(crate) mod history;
 pub mod ibkr;
 pub mod louve;
@@ -22,7 +24,8 @@ pub fn register(routes: &mut Routes) {
     routes
         .get("/api/sync/plan", member_sync::manual_plan)
         .get("/api/sync/history", history::list)
-        .delete("/api/sync/history", history::clear);
+        .delete("/api/sync/history", history::clear)
+        .get("/api/sync/continuity", continuity::report);
     enable_banking::register(routes);
     exchanges::register(routes);
     wallets::register(routes);
@@ -39,6 +42,7 @@ pub fn register(routes: &mut Routes) {
 pub struct SyncHooks {
     /// Track T6 replaces it with the bank sidecars' resyncReporting.
     sidecars: RwLock<Arc<dyn member_sync::SidecarSources>>,
+    pub flights: flight::Flights,
     pub finary: finary::Hooks,
     pub exchanges: exchanges::Hooks,
     pub ibkr: ibkr::Hooks,
@@ -54,6 +58,7 @@ impl SyncHooks {
     pub fn new(db: Db) -> Self {
         Self {
             sidecars: RwLock::new(Arc::new(member_sync::NoSidecarSessions)),
+            flights: flight::Flights::default(),
             finary: finary::Hooks::new(),
             exchanges: exchanges::Hooks::new(),
             ibkr: ibkr::Hooks::default(),

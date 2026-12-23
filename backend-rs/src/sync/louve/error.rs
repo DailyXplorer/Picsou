@@ -23,7 +23,7 @@ pub enum Kind {
     Transient(&'static str),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Failure {
     Sync {
         code: SidecarErrorCode,

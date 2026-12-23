@@ -13,8 +13,8 @@ use serde_json::Value;
 use super::error::{SyncFailure, WiseError};
 use super::store::{self, WiseConnection};
 use super::{
-    COLOR, EXTERNAL_ID_PREFIX, MAX_NAME_LEN, PROVIDER, STATUS_ERROR, STATUS_REAUTH_REQUIRED,
-    WiseJar, client, currency,
+    COLOR, EXTERNAL_ID_PREFIX, MAX_NAME_LEN, PROVIDER, SOURCE, STATUS_ERROR,
+    STATUS_REAUTH_REQUIRED, WiseJar, client, currency,
 };
 use crate::AppState;
 use crate::error::{AppError, AppResult};
@@ -43,7 +43,7 @@ pub(super) struct ConnectionStatus {
 }
 
 /// Reads the jars once to prove the token works, then stores it and imports them. A refused
-/// token stores nothing.
+/// token stores nothing, and neither does one whose connection was removed meanwhile.
 pub(super) async fn connect(
     state: &AppState,
     api_token: &str,
@@ -53,15 +53,25 @@ pub(super) async fn connect(
         .await?
         .ok_or_else(|| AppError::NotFound("Family member not found".into()))?;
     let token = java_trim(api_token);
+    let removals = &state.connectors.removals;
+    let sign_in = removals.sign_in(SOURCE, member.id);
     let jars = fetch_jars(state, token).await?;
     let encrypted = state.crypto.encrypt(token)?;
     let now = state.clock.now();
     prefetch_rates(state, &jars, member.id).await?;
     let mut tx = state.db.begin().await?;
     store::save_token(&mut tx, member.id, &encrypted, now).await?;
-    tracing::info!("Wise token stored for member {member_id}");
     let responses = import_jars(state, &mut tx.as_handle(), &jars, member.id, now).await?;
-    tx.commit().await?;
+    if !removals
+        .commit_unless_removed(tx, sign_in, SOURCE, member.id)
+        .await?
+    {
+        return Err(WiseError::sync(
+            "The Wise connection was removed during the sign-in. Connect again with a token.",
+        )
+        .into());
+    }
+    tracing::info!("Wise token stored for member {member_id}");
     history::record(state, member_id, Source::Wise, None, Event::SignedIn).await;
     history::record(state, member_id, Source::Wise, None, Event::Synced).await;
     Ok(responses)
@@ -100,9 +110,12 @@ pub(super) async fn connection_status(
 }
 
 pub(super) async fn delete_connection<'e>(
+    state: &AppState,
     db: impl crate::db::DbExec<'e>,
     member_id: i64,
 ) -> sqlx::Result<bool> {
+    let removals = &state.connectors.removals;
+    removals.record(SOURCE, member_id).await;
     let deleted = store::delete_by_member(db, member_id).await?;
     tracing::info!("Wise connection cleared for member {member_id}");
     Ok(deleted)
@@ -117,7 +130,7 @@ pub(super) async fn sync(state: &AppState, member_id: i64) -> AppResult<Vec<Valu
                 code: None,
             })
         })?;
-    Ok(sync_with_connection(state, &connection, member_id).await?)
+    Ok(sync_with_connection(state, connection, member_id).await?)
 }
 
 /// Scheduler and Sync All entry point: reports failures instead of returning them.
@@ -126,7 +139,7 @@ pub(super) async fn resync_reporting(state: &AppState, member_id: i64) -> Source
         Source::Wise,
         store::find_by_member(&state.db, member_id).await,
         |stored| &stored.status,
-        |stored| async move { sync_with_connection(state, &stored, member_id).await },
+        |stored| sync_with_connection(state, stored, member_id),
         |e| e.code,
     )
     .await
@@ -136,11 +149,16 @@ pub(super) async fn resync_reporting(state: &AppState, member_id: i64) -> Source
 /// rolled-back import; anything but a SyncException becomes the generic retry message.
 async fn sync_with_connection(
     state: &AppState,
-    connection: &WiseConnection,
+    connection: WiseConnection,
     member_id: i64,
 ) -> Result<Vec<Value>, SyncFailure> {
-    let result = run_import(state, connection, member_id).await;
-    history::imported(state, member_id, Source::Wise, result, |e| e.code).await
+    let app = state.clone();
+    let import = async move {
+        let result = run_import(&app, &connection, member_id).await;
+        history::imported(&app, member_id, Source::Wise, result, |e| e.code).await
+    };
+    let flights = &state.sync.flights;
+    flights.join(Source::Wise, member_id, 0, import).await
 }
 
 async fn run_import(
@@ -189,6 +207,12 @@ async fn try_sync(
     let jars = fetch_jars(state, &token).await?;
     prefetch_rates(state, &jars, member_id).await?;
     let mut tx = state.db.begin().await?;
+    // The connection first, then its accounts: the order an account deletion takes them in.
+    if !store::lock(&mut tx, connection.id).await? {
+        return Err(WiseError::sync(
+            "The Wise connection was removed during the sync.",
+        ));
+    }
     let member = members::find_by_id(&mut tx, member_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Family member not found".into()))?;
@@ -277,6 +301,7 @@ async fn upsert_jar(
         return Ok(None);
     }
     let mut account = match existing {
+        Some(account) if accounts::kept_by_hand(&account, PROVIDER) => return Ok(None),
         Some(mut account) => {
             account.current_balance = jar.total_worth;
             account.currency = jar.currency.clone();

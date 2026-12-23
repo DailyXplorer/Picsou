@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use crate::AppState;
 use crate::clock::AppClock;
 use crate::routes::Routes;
+use crate::sync::continuity;
 
 pub fn register(_routes: &mut Routes) {}
 
@@ -156,7 +157,26 @@ pub fn spawn_schedulers(state: AppState, stop: watch::Receiver<bool>) -> Schedul
         ));
     }
 
-    // 6. 300 s fixed-delay stale Natixis sync recovery.
+    // 6. When Picsou runs, so that a bank session lost while it was off is not blamed on the bank.
+    {
+        let s = state.clone();
+        let rx = stop.clone();
+        tasks.spawn(fixed_delay_loop(
+            Duration::ZERO,
+            continuity::HEARTBEAT,
+            rx,
+            move || {
+                let s = s.clone();
+                async move {
+                    if let Err(e) = continuity::heartbeat(&s).await {
+                        tracing::warn!("Could not record that Picsou is running: {e}");
+                    }
+                }
+            },
+        ));
+    }
+
+    // 7. 300 s fixed-delay stale Natixis sync recovery.
     {
         let s = state;
         let rx = stop;

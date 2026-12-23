@@ -98,7 +98,7 @@ impl IntoResponse for Problem {
 /// Field name to message, as the 422 "errors" map.
 pub type FieldErrors = BTreeMap<String, String>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum AppError {
     /// ResourceNotFoundException: 404 with the message as detail.
     #[error("not found: {0}")]

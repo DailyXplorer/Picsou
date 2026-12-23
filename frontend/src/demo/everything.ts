@@ -61,6 +61,36 @@ export const everything = {
     authLink: null,
     lastSyncedAt: daysAgo(12),
   },
+  /** A bank that asked to sign in again, one that holds, and two banks behind one provider. */
+  syncHistory: [
+    { source: 'bnp', at: daysAgo(1), startedAt: daysAgo(41), kind: 'failed', stage: 'session', code: 'SESSION_EXPIRED', needsReauth: true },
+    { source: 'wise', at: daysAgo(1), startedAt: daysAgo(75), kind: 'synced', stage: null, code: null, needsReauth: false },
+    { source: 'enable-banking', at: daysAgo(1), startedAt: daysAgo(30), kind: 'synced', stage: null, code: null, needsReauth: false },
+    { source: 'bnp', at: daysAgo(2), startedAt: daysAgo(41), kind: 'renewed', stage: null, code: null, needsReauth: false },
+    { source: 'bnp', at: daysAgo(2), startedAt: daysAgo(41), kind: 'synced', stage: null, code: null, needsReauth: false },
+    { source: 'enable-banking', at: daysAgo(12), startedAt: daysAgo(100), kind: 'failed', stage: 'session', code: 'ENABLE_BANKING_SESSION_EXPIRED', needsReauth: true },
+  ],
+  syncContinuity: [
+    {
+      source: 'bnp', observedDays: 61, interruptions: 2,
+      connections: [
+        { firstSeenAt: daysAgo(41), signedInAt: daysAgo(41), syncedAt: daysAgo(2), interruptedAt: daysAgo(1), cause: 'bankRefused', days: { synced: 37, stopped: 3 } },
+        { firstSeenAt: daysAgo(62), signedInAt: daysAgo(62), syncedAt: daysAgo(43), interruptedAt: daysAgo(42), cause: 'bankRefused', endedAt: daysAgo(41), days: { synced: 19, stopped: 0 } },
+      ],
+    },
+    {
+      source: 'wise', observedDays: 75, interruptions: 0,
+      connections: [{ firstSeenAt: daysAgo(75), signedInAt: daysAgo(75), syncedAt: daysAgo(1), days: { synced: 74, stopped: 0 } }],
+    },
+    {
+      source: 'enable-banking', name: 'BNP Paribas', validUntil: daysAgo(-150), observedDays: 30, interruptions: 0,
+      connections: [{ firstSeenAt: daysAgo(30), signedInAt: daysAgo(30), syncedAt: daysAgo(1), days: { synced: 29, stopped: 1 } }],
+    },
+    {
+      source: 'enable-banking', name: 'Société Générale', validUntil: daysAgo(12), observedDays: 88, interruptions: 1,
+      connections: [{ firstSeenAt: daysAgo(100), signedInAt: daysAgo(100), syncedAt: daysAgo(13), interruptedAt: daysAgo(12), cause: 'bankRefused', days: { synced: 85, stopped: 0 } }],
+    },
+  ],
   /** The second demo exchange, no longer connected. */
   failingExchangeId: 2,
 }

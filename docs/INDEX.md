@@ -106,6 +106,7 @@
 | 2026-12-02 | [Dual-transport MCP (`AUTO`) by default](./decisions/2026-12-02-mcp-auto-dual-transport.md) | Active |
 | 2026-12-03 | [Yomoni assurance-vie sync](./decisions/2026-12-03-yomoni-sync.md) | Proposed |
 | 2026-12-03 | [The transaction hook lives under /mcp, behind the access key](./decisions/2026-12-03-transaction-hook-under-mcp.md) | Active |
+| 2026-12-05 | [Linxea through a native in-process connector, with a remembered device](./decisions/2026-12-05-linxea-native-connector.md) | Active |
 | 2026-12-14 | [BuildKit layer caches in GHCR tags, not in the Actions cache](./decisions/2026-12-14-buildkit-layer-cache-in-ghcr.md) | Active |
 | 2026-12-14 | [Shared controls for direct bank connectors](./decisions/2026-12-14-connector-controls.md) | Active |
 | 2026-12-14 | [Share the scheduled import path for bank connectors](./decisions/2026-12-14-scheduled-sidecars.md) | Active |
@@ -115,6 +116,8 @@
 | 2026-12-16 | [Redesign the interface on Astryx, with Hubot Sans and Libre Franklin](./decisions/2026-12-16-astryx-redesign.md) | Active |
 | 2026-12-21 | [Run the SQLite app with optional bank services](./decisions/2026-12-21-single-container.md) | Active |
 | 2026-12-22 | [Keep sync history per member](./decisions/2026-12-22-sync-history.md) | Proposed |
+| 2026-12-23 | [Sum up each connection for 200 days](./decisions/2026-12-23-connection-continuity.md) | Proposed |
+| 2026-12-23 | [Join the sync already running for a connection](./decisions/2026-12-23-one-sync-per-connection.md) | Proposed |
 
 ## Feature notes
 

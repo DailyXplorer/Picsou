@@ -1,6 +1,7 @@
 //! IbkrControllerTest, IbkrSyncServiceTest and IbkrStatusWriterTest over HTTP, with the Flex Web
 //! Service stubbed by wiremock. Synthetic account ids and tokens only.
 
+use crate::connectors::support::{assert_left_alone, keep_by_hand};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -627,6 +628,22 @@ async fn a_token_pasted_while_the_old_one_is_refused_stays_connected() {
 }
 
 async fn refuse_token(f: &Fixture, token: &str) {
+    answer_refused(f, token).await;
+    assert_eq!(f.sync().await.1["code"], "SESSION_EXPIRED");
+    assert_eq!(f.status().await["status"], "REAUTH_REQUIRED");
+}
+
+/// Within one instance, a second sync shares the first: only another one on the same database can
+/// be refused while the first still waits.
+async fn refuse_token_elsewhere(f: &Fixture) {
+    answer_refused(f, TOKEN).await;
+    let other = f.app.other_instance();
+    let refused = ibkr::resync_reporting(&other, f.member_id).await;
+    assert_eq!(refused.status, SyncStatus::NeedsReauth);
+    assert_eq!(f.status().await["status"], "REAUTH_REQUIRED");
+}
+
+async fn answer_refused(f: &Fixture, token: &str) {
     Mock::given(method("GET"))
         .and(path("/SendRequest"))
         .and(query_param("t", token))
@@ -638,8 +655,6 @@ async fn refuse_token(f: &Fixture, token: &str) {
         .respond_with(ResponseTemplate::new(200).set_body_string(statement(CASH_REPORT, "")))
         .mount(&f.server)
         .await;
-    assert_eq!(f.sync().await.1["code"], "SESSION_EXPIRED");
-    assert_eq!(f.status().await["status"], "REAUTH_REQUIRED");
 }
 
 #[tokio::test]
@@ -662,7 +677,7 @@ async fn stale_positions_cannot_clear_a_new_tokens_refusal() {
 
 #[tokio::test]
 async fn stale_positions_cannot_clear_the_same_tokens_refusal() {
-    let (f, stale) = during_first_reply(SUCCESS, async |f| refuse_token(f, TOKEN).await).await;
+    let (f, stale) = during_first_reply(SUCCESS, refuse_token_elsewhere).await;
     assert_eq!(f.status().await["status"], "REAUTH_REQUIRED");
     assert_eq!(f.account_count().await, 0);
     assert_eq!(stale.0, StatusCode::UNPROCESSABLE_ENTITY);
@@ -672,8 +687,7 @@ async fn stale_positions_cannot_clear_the_same_tokens_refusal() {
 async fn a_late_generic_error_cannot_clear_the_same_tokens_refusal() {
     let invalid_query = "<FlexStatementResponse><Status>Fail</Status><ErrorCode>1014</ErrorCode>\
         <ErrorMessage>Query is invalid.</ErrorMessage></FlexStatementResponse>";
-    let (f, failed) =
-        during_first_reply(invalid_query, async |f| refuse_token(f, TOKEN).await).await;
+    let (f, failed) = during_first_reply(invalid_query, refuse_token_elsewhere).await;
     assert_eq!(failed.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(f.status().await["status"], "REAUTH_REQUIRED");
 }
@@ -2782,4 +2796,22 @@ async fn the_cash_from_the_opening_is_proved_by_the_request_that_reached_it() {
             .await
             .unwrap();
     assert!(!covered);
+}
+
+#[tokio::test]
+async fn an_account_the_member_keeps_by_hand_is_left_alone_while_still_listed() {
+    let f = Fixture::new().await;
+    f.connect().await;
+    f.price("AAPL", "180").await;
+    f.flex(&[&statement("", MIXED)]).await;
+    assert_eq!(f.sync().await.0, StatusCode::OK);
+    keep_by_hand(&f.app, &f.admin, "ibkr_U1234567").await;
+    let numberless = f.numberless_account().await;
+
+    let (status, body) = f.sync().await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_left_alone(&f.app, "ibkr_U1234567").await;
+    // Kept by hand is not deleted: the numberless account still hands over its positions.
+    assert!(f.holdings(numberless).await.is_empty());
 }

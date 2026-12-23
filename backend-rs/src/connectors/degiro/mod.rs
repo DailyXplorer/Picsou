@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::sidecar::client::CallError;
+use super::sidecar::removals::SignIn;
 use super::sidecar::web::consume;
 use super::sidecar::{SidecarHttp, SyncError};
 use crate::AppState;
@@ -229,6 +230,7 @@ async fn initiate(
     ip: ClientIp,
     Json(req): Json<InitiateRequest>,
 ) -> AppResult<AxumJson<AuthInitResponse>> {
+    let sign_in = state.connectors.removals.sign_in(PROVIDER, auth.member_id);
     consume(&state, &policies::DEGIRO_AUTH, &ip, RATE_LIMITED)?;
     let response = call(
         &state,
@@ -249,12 +251,14 @@ async fn initiate(
         let blob = text(&response, "sessionBlob").ok_or_else(|| {
             SyncError::uncoded("DEGIRO authentication did not complete. Please try again.")
         })?;
-        store_session_and_sync(&state, &blob, auth.member_id).await?;
+        store_session_and_sync(&state, &blob, auth.member_id, sign_in).await?;
         return Ok(AxumJson(AuthInitResponse {
             process_id: None,
             totp_required: false,
         }));
     }
+    let removals = &state.connectors.removals;
+    removals.wait_for_code(PROVIDER, auth.member_id, &process_id, sign_in);
     Ok(AxumJson(AuthInitResponse {
         process_id: Some(process_id),
         totp_required: true,
@@ -267,6 +271,9 @@ async fn complete(
     ip: ClientIp,
     Json(req): Json<CompleteRequest>,
 ) -> AppResult<AxumJson<SessionStatusResponse>> {
+    let process_id = req.process_id.as_deref().unwrap_or_default();
+    let removals = &state.connectors.removals;
+    let sign_in = removals.resume(PROVIDER, auth.member_id, process_id);
     consume(&state, &policies::DEGIRO_AUTH, &ip, RATE_LIMITED)?;
     let response = call(
         &state,
@@ -280,7 +287,7 @@ async fn complete(
         SyncError::uncoded("DEGIRO verification did not complete. Please try again.")
     })?;
     Ok(AxumJson(
-        store_session_and_sync(&state, &blob, auth.member_id).await?,
+        store_session_and_sync(&state, &blob, auth.member_id, sign_in).await?,
     ))
 }
 
@@ -296,12 +303,25 @@ async fn status(
 }
 
 async fn clear(State(state): State<AppState>, auth: Auth) -> AppResult<StatusCode> {
-    db::query("DELETE FROM degiro_session WHERE member_id = $1")
-        .bind(auth.member_id)
-        .execute(&state.db)
-        .await?;
+    let mut tx = state.db.begin().await?;
+    remove_session(&state, &mut tx, auth.member_id).await?;
+    tx.commit().await?;
     tracing::info!("DEGIRO session cleared for member {}", auth.member_id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes the session and voids the logins in flight. Whether there was a session to delete.
+pub async fn remove_session(
+    state: &AppState,
+    db: impl DbExec<'_>,
+    member_id: i64,
+) -> AppResult<bool> {
+    state.connectors.removals.record(PROVIDER, member_id).await;
+    let deleted = db::query("DELETE FROM degiro_session WHERE member_id = $1")
+        .bind(member_id)
+        .execute(db)
+        .await?;
+    Ok(deleted.rows_affected() > 0)
 }
 
 pub async fn get_status(state: &AppState, member_id: i64) -> AppResult<SessionStatusResponse> {
@@ -319,11 +339,13 @@ pub async fn get_status(state: &AppState, member_id: i64) -> AppResult<SessionSt
     })
 }
 
-/// Stores the session, then imports at once; a failed first import still leaves it stored.
+/// Stores the session, then imports at once; a failed first import still leaves it stored. A
+/// connection removed since the login started stays removed.
 async fn store_session_and_sync(
     state: &AppState,
     plain_blob: &str,
     member_id: i64,
+    sign_in: SignIn,
 ) -> AppResult<SessionStatusResponse> {
     let now = state.clock.now();
     let encrypted = state.crypto.encrypt(plain_blob)?;
@@ -342,6 +364,12 @@ async fn store_session_and_sync(
         .bind(now)
         .execute(&mut tx)
         .await?;
+        let removals = &state.connectors.removals;
+        let _storing = removals.storing().await;
+        if removals.removed_since(sign_in, PROVIDER, member_id) {
+            let removed = "The DEGIRO connection was removed during the login";
+            return Err(SyncError::uncoded(removed).into());
+        }
         tx.commit().await?;
     }
     history::record(
@@ -447,6 +475,7 @@ async fn commit_portfolio(
     Ok(Some(account))
 }
 
+#[derive(Clone)]
 enum Refresh {
     Imported(Box<Account>),
     Expired,
@@ -454,6 +483,19 @@ enum Refresh {
 }
 
 async fn refresh(state: &AppState, member_id: i64, stored: DegiroSession) -> AppResult<Refresh> {
+    let app = state.clone();
+    let sync = async move { read_and_import(&app, member_id, stored).await };
+    let flights = &state.sync.flights;
+    flights
+        .join(Connector::Degiro.into(), member_id, 0, sync)
+        .await
+}
+
+async fn read_and_import(
+    state: &AppState,
+    member_id: i64,
+    stored: DegiroSession,
+) -> AppResult<Refresh> {
     let encrypted = &stored.session_blob;
     let plain = state.crypto.decrypt(encrypted)?;
     match fetch_portfolio(state, &plain).await {
@@ -914,6 +956,7 @@ async fn upsert_account(
         match accounts::find_by_external_id_and_member(&mut *conn, EXTERNAL_ACCOUNT_ID, member_id)
             .await?
         {
+            Some(account) if accounts::kept_by_hand(&account, PROVIDER) => return Ok(account),
             Some(mut account) => {
                 account.current_balance = total;
                 account.cash_balance = Some(data.cash_eur);

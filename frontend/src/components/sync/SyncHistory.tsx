@@ -6,9 +6,11 @@ import { Button } from '@astryxdesign/core/Button'
 import { Icon } from '@astryxdesign/core/Icon'
 import { Text } from '@astryxdesign/core/Text'
 import { DialogActions, DialogLayout } from '@/components/shared/DialogForm'
+import { FactRow, FactTable } from '@/components/shared/FactTable'
 import { useSyncHistory } from '@/features/sync/hooks'
 import type { SyncHistoryEntry } from '@/features/sync/api'
-import { formatDateTime, getLocale } from '@/lib/utils'
+import { formatDateTime, formatSpan } from '@/lib/utils'
+import { SyncContinuity } from './SyncContinuity'
 
 const otherNames: Record<string, string> = {
   bricks: 'Bricks',
@@ -18,23 +20,11 @@ const otherNames: Record<string, string> = {
   'trade-republic': 'Trade Republic',
 }
 
-// A rejected request tells us when we noticed the expiry. The actual
-// deadline can be anywhere after the last good read.
-function elapsed(row: SyncHistoryEntry) {
-  if (!row.startedAt) return null
-  const minutes = Math.floor((Date.parse(row.at) - Date.parse(row.startedAt)) / 60000)
-  if (minutes < 1) return null
-  const unit = (value: number, name: string) =>
-    new Intl.NumberFormat(getLocale(), { style: 'unit', unit: name, unitDisplay: 'short' }).format(value)
-  const days = Math.floor(minutes / 1440)
-  const hours = Math.floor(minutes / 60) % 24
-  return [days && unit(days, 'day'), hours && unit(hours, 'hour'), !days && minutes % 60 && unit(minutes % 60, 'minute')]
-    .filter(Boolean).join(' ')
-}
-
 function Observation({ row, provider }: { row: SyncHistoryEntry; provider?: string }) {
   const { t } = useTranslation()
-  const age = elapsed(row)
+  // A rejected request tells us when we noticed the expiry. The actual
+  // deadline can be anywhere after the last good read.
+  const age = row.startedAt && formatSpan(row.startedAt, row.at)
   const failed = row.kind === 'failed'
   return (
     <li className="flex min-w-0 flex-col gap-1 border-b border-[var(--color-border)] py-3 last:border-b-0">
@@ -63,7 +53,7 @@ interface Props {
 
 export function SyncHistory({ providers, onBack, onClose }: Props) {
   const { t } = useTranslation()
-  const { history, clear } = useSyncHistory()
+  const { history, continuity, clear } = useSyncHistory()
   const [selected, setSelected] = useState<string>()
   const [confirm, setConfirm] = useState(false)
   const entries = history.data ?? []
@@ -72,7 +62,9 @@ export function SyncHistory({ providers, onBack, onClose }: Props) {
   // The API already orders events across sources, including simultaneous
   // completions. A member can filter down to all 30 events for one connector.
   const rows = source ? entries.filter(row => row.source === source) : entries.slice(0, 30)
-  const success = source && rows.find(row => row.kind === 'synced')
+  const banks = source ? (continuity.data ?? []).filter(bank => bank.source === source) : []
+  // An older server, or a failed read of the summary, still leaves this date in the events.
+  const success = source && banks.length === 0 && rows.find(row => row.kind === 'synced')
   const name = (id: string) => providers.find(p => p.type === id)?.name
     ?? otherNames[id] ?? (id === 'wallets' ? t('sync.wallets.title')
       : id === 'crypto-exchanges' ? t('sync.exchanges.title') : id)
@@ -120,12 +112,17 @@ export function SyncHistory({ providers, onBack, onClose }: Props) {
                 variant={id === source ? 'primary' : 'secondary'} size="sm" onClick={() => setSelected(id)} />
             ))}
           </div>
-          <div className="flex flex-col gap-1">
-            {success && <Text weight="semibold">{t('sync.history.lastSuccess', { date: formatDateTime(success.at) })}</Text>}
-            <Text type="supporting" color="secondary">{t('sync.history.limit')}</Text>
-          </div>
+          {banks.map((bank, i) => (
+            <SyncContinuity key={i} bank={bank} title={banks.length > 1 ? bank.name ?? name(bank.source) : undefined} />
+          ))}
+          {success && (
+            <FactTable label={t('sync.continuity.title')}>
+              <FactRow label={t('sync.history.lastSuccess')} value={formatDateTime(success.at)} />
+            </FactTable>
+          )}
+          {!source && <Text type="supporting" color="secondary">{t('sync.history.limit')}</Text>}
           <Button icon={<Icon icon={ArrowClockwise} />} variant="ghost" label={t('sync.history.refresh')}
-            isLoading={history.isFetching} onClick={() => void history.refetch()} />
+            isLoading={history.isFetching} onClick={() => { void history.refetch(); void continuity.refetch() }} />
           <ol className="flex flex-col" aria-label={source ? name(source) : t('sync.history.all')}>
             {rows.map((row, i) => <Observation key={`${row.source}-${i}`} row={row} provider={source ? undefined : name(row.source)} />)}
           </ol>

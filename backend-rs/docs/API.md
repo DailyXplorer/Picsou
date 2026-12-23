@@ -1356,8 +1356,29 @@ An empty history returns an empty list. No bank request runs.
 
 #### `DELETE /api/sync/history`
 
-Clears this member's diagnostic events for all connectors and returns
-204. This leaves connection state and imported data intact.
+Clears this member's diagnostic events for all connectors, with the
+observations `GET /api/sync/continuity` sums up, and returns 204. This
+leaves connection state and imported data intact.
+
+#### `GET /api/sync/continuity`
+
+Sums up how long each of the member's connections lasted, over the last 200
+days. One entry per connector, or per bank behind Enable Banking:
+
+- `source`, and for Enable Banking the bank's `name` and the consent's
+  announced end (`validUntil`);
+- `observedDays`: days Picsou ran and the connection was in use;
+- `interruptions`: connections that ended because the member had to sign in again;
+- `connections`, newest first: `firstSeenAt`, `signedInAt` (absent when the
+  sign-in predates the observation), `renewedAt`, `syncedAt`, `interruptedAt`
+  with its `code` and `cause` (`localSession`, `bankRefused`,
+  `actionRequired` or `unknown`), `stoppedMinutes` (how long Picsou was off
+  between the last good read and the refusal), `endedAt` with `endedBy`
+  (`signIn` or `removed`), `longestStreak` in days, and `days` counted as
+  `synced`, `refused`, `failed`, `idle` (Picsou ran, no sync) or `stopped`
+  (Picsou was off).
+
+Absent values are left out. No bank request runs.
 
 #### Enable Banking
 

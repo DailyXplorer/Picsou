@@ -68,6 +68,37 @@ async fn read(b: &Bank, id: i64, uids: &[&str]) -> Value {
     r.json()
 }
 
+/// The provider counts each read against a small daily quota.
+#[tokio::test]
+async fn a_retry_during_the_daily_sync_reads_the_bank_once() {
+    let b = bank().await;
+    let id = linked(&b).await;
+    savings(&b, "first", "stable", "12").await;
+    let consent = json!({"status":"AUTHORIZED","accounts":["first"],
+        "access":{"valid_until":"2026-06-01T10:00:00+02:00"}});
+    Mock::given(method("GET"))
+        .and(path("/sessions/passbooks"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(consent)
+                .set_delay(std::time::Duration::from_secs(1)),
+        )
+        .expect(1)
+        .mount(&b.server)
+        .await;
+
+    let retry = format!("/api/sync/{id}/retry");
+    let (daily, retry) = tokio::join!(
+        resync_all_reporting(&b.app.state, b.member_id),
+        b.admin.post(&retry).send()
+    );
+
+    assert_eq!(daily.status, SyncStatus::Synced);
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text());
+    assert_eq!(retry.json().as_array().unwrap().len(), 1);
+    b.server.verify().await;
+}
+
 #[tokio::test]
 async fn a_new_uid_preserves_a_passbook_without_an_iban_and_its_history() {
     let b = bank().await;
@@ -158,6 +189,47 @@ async fn an_explicitly_revoked_session_never_reads_its_old_accounts() {
             .iter()
             .all(|r| !r.url.path().starts_with("/accounts/"))
     );
+}
+
+#[tokio::test]
+async fn each_bank_behind_the_provider_keeps_its_own_observation() {
+    let b = bank().await;
+    let healthy = linked(&b).await;
+    let institution = "Other::FR::personal";
+    let status = RequisitionStatus::Linked;
+    requisition(&b.app, b.member_id, "second", institution, status, None).await;
+    savings(&b, "first", "stable", "12").await;
+    session(
+        &b,
+        200,
+        json!({"status":"AUTHORIZED","accounts":["first"],
+        "access":{"valid_until":"2026-06-01T10:00:00+02:00"}}),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/sessions/second"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"status":"REVOKED","accounts":[]})),
+        )
+        .mount(&b.server)
+        .await;
+    resync_all_reporting(&b.app.state, b.member_id).await;
+
+    let banks = b.admin.get("/api/sync/continuity").send().await.json();
+
+    let banks = banks.as_array().unwrap();
+    assert_eq!(banks.len(), 2, "{banks:?}");
+    let refused = banks.iter().find(|bank| bank["interruptions"] == 1);
+    let refused = &refused.unwrap()["connections"][0];
+    assert_eq!(refused["cause"], "bankRefused");
+    let healthy_bank = banks.iter().find(|bank| bank["interruptions"] == 0);
+    let healthy_bank = healthy_bank.unwrap();
+    assert_eq!(healthy_bank["validUntil"], "2026-06-01T08:00:00Z");
+    assert_eq!(healthy_bank["connections"][0]["days"]["synced"], 1);
+    let requisitions = b.admin.get("/api/sync/status").send().await.json();
+    let named = requisitions.as_array().unwrap().iter();
+    let named = named.clone().find(|row| row["id"] == healthy).unwrap();
+    assert_eq!(healthy_bank["name"], named["institutionName"]);
 }
 
 #[tokio::test]
