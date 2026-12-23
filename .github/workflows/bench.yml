@@ -1,0 +1,22 @@
+name: Draft permission bench
+on:
+  pull_request:
+    types: [opened]
+permissions: {}
+jobs:
+  narrow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {pull-requests: write}
+    steps:
+      - env: {GH_TOKEN: '${{ github.token }}', ID: '${{ github.event.pull_request.node_id }}'}
+        run: gh api graphql -f query='mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{isDraft}}}' -f id="$ID"
+  wide:
+    needs: narrow
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {pull-requests: write, contents: write}
+    steps:
+      - env: {GH_TOKEN: '${{ github.token }}', ID: '${{ github.event.pull_request.node_id }}'}
+        run: gh api graphql -f query='mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{isDraft}}}' -f id="$ID"
