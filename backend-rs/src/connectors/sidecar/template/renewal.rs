@@ -18,7 +18,7 @@ pub(crate) enum Renewal {
 /// A provider may return a replacement session or renew its own profile.
 /// Only an explicit expiry can release the saved login. The second result
 /// is final, even when the provider immediately reports another expiry.
-pub(crate) async fn after_expiry<T>(
+async fn after_expiry<T>(
     first: JobResult<T>,
     renew: impl Future<Output = JobResult<Option<T>>>,
 ) -> JobResult<T> {

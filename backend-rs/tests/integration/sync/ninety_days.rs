@@ -37,8 +37,8 @@ enum Family {
     Renewed,
     /// CORUM: an encrypted login can open a new session unattended.
     SavedLogin,
-    /// Revolut: the session stays in the sidecar's browser.
-    BrowserProfile,
+    /// Revolut on Desktop: the window hands over a session, and each read a newer one.
+    DesktopWindow,
     /// Amundi.
     Stored,
 }
@@ -82,8 +82,6 @@ impl Script {
         let (name, number) = (NAMES[who], self.issued);
         let access = match self.family {
             Family::Token => format!("{number:08x}-4b5a-4978-8796-a5b4c3d2e1f0"),
-            // The sidecar finds the profile by member, whatever the sign-in.
-            Family::BrowserProfile => return self.visitors[who].access.clone(),
             Family::Renewed => STANDARD.encode(
                 json!({"v": 2, "brand": "bnp", "cookies": [{"name": "S",
                     "domain": "mabanque.bnpparibas", "path": "/", "value": format!("{name}-{number}")}]})
@@ -114,7 +112,7 @@ impl Script {
             Family::Token => path.ends_with("/profiles"),
             Family::Renewed => path == "/accounts",
             Family::SavedLogin => path == "/portfolio",
-            Family::BrowserProfile => path == "/sync",
+            Family::DesktopWindow => path == "/sync",
             Family::Stored => path == "/positions",
         }
     }
@@ -124,7 +122,7 @@ impl Script {
         let ok = |body: Value| ResponseTemplate::new(200).set_body_json(body);
         // Picsou takes only the exact body for a refusal: a proxy can answer 401 too.
         let refused = match self.family {
-            Family::BrowserProfile => json!({"error": "SESSION_EXPIRED"}),
+            Family::DesktopWindow => json!({"error": "SESSION_EXPIRED"}),
             _ => json!({"detail": "SESSION_EXPIRED"}),
         };
         match (self.family, path) {
@@ -142,6 +140,11 @@ impl Script {
                 );
             }
             (Family::Renewed, "/keypad") => return ok(json!({"status": "CODE_REQUIRED"})),
+            (Family::DesktopWindow, "/webview/start") => return ok(json!({"processId": "p-1"})),
+            (Family::DesktopWindow, "/webview/status/p-1") => {
+                let session = self.issue(self.signing_in);
+                return ok(json!({"status": "DONE", "sessionState": session}));
+            }
             (_, "/complete") => return ok(json!({"sessionState": self.issue(self.signing_in)})),
             (Family::SavedLogin, "/initiate") => {
                 let body = String::from_utf8_lossy(&request.body);
@@ -206,9 +209,10 @@ impl Script {
                         "quantity": n("1"), "withdrawalPrice": worth, "subscriptionPrice": worth,
                         "displayedValueEur": worth, "valuationDate": "2026-01-10"}]}})
             }
-            Family::BrowserProfile => {
-                json!({"accounts": [{"externalId": id, "name": "Revolut EUR", "type": "CHECKING",
-                    "balance": worth, "currency": "EUR", "transactions": []}]})
+            Family::DesktopWindow => {
+                json!({"sessionState": self.issue(who), "accounts": [{"externalId": id,
+                    "name": "Revolut EUR", "type": "CHECKING", "balance": worth, "currency": "EUR",
+                    "transactions": []}]})
             }
             Family::Stored => {
                 json!([{"externalId": id, "name": "PEG", "planKind": "PEG", "employer": "ACME",
@@ -290,7 +294,7 @@ impl Simulation {
             Family::Token => "WISE_API_URL",
             Family::Renewed => "BNP_AUTH_URL",
             Family::SavedLogin => "CORUM_AUTH_URL",
-            Family::BrowserProfile => "REVOLUT_AUTH_URL",
+            Family::DesktopWindow => "REVOLUT_AUTH_URL",
             Family::Stored => "AMUNDI_AUTH_URL",
         };
         let mut app = TestApp::builder().with_admin().env(url, server.uri());
@@ -306,6 +310,9 @@ impl Simulation {
                     "ENABLEBANKING_REDIRECT_URI",
                     "https://picsou.test/sync/callback",
                 );
+        }
+        if family == Family::DesktopWindow {
+            app = app.env("PICSOU_DESKTOP", "true");
         }
         let app = app.spawn().await;
         let mut ids = [0; 2];
@@ -420,12 +427,14 @@ impl Simulation {
                 let login = json!({"login": NAMES[who], "password": "secret", "remember": true});
                 self.post(&client, "/api/corum/auth", login).await;
             }
-            Family::BrowserProfile => {
-                let login = json!({"phoneNumber": "+33612345678", "passcode": "123456"});
-                self.post(&client, "/api/revolut/sync", login).await;
+            Family::DesktopWindow => {
+                let start = "/api/revolut/webview/start?rememberSession=true";
+                self.post(&client, start, json!({})).await;
+                let status = client.get("/api/revolut/webview/status/p-1");
+                assert_eq!(status.send().await.json()["session"]["sessionSaved"], true);
+                self.app.state.connectors.jobs.wait_idle().await;
                 let account = format!("{}-account", NAMES[who]);
-                let picked =
-                    json!({"selectedExternalIds": [account], "remember": true, "voluntary": true});
+                let picked = json!({"selectedExternalIds": [account], "voluntary": true});
                 self.post(&client, "/api/revolut/sync/confirm", picked)
                     .await;
             }
@@ -573,7 +582,7 @@ impl Simulation {
             Family::Token => "/api/wise/connection".to_owned(),
             Family::Renewed => "/api/bnp/session".to_owned(),
             Family::SavedLogin => "/api/corum/session".to_owned(),
-            Family::BrowserProfile => "/api/revolut/session".to_owned(),
+            Family::DesktopWindow => "/api/revolut/session".to_owned(),
             Family::Stored => "/api/amundi/session".to_owned(),
         };
         let gone = client.delete(&path).send().await;
@@ -617,7 +626,9 @@ async fn ninety_days(family: Family) {
         let answers = match day {
             5 => [Down, Down],
             8 => [Cut, Cut],
-            12 if family == Family::Renewed => [RenewedThenFailed, Good],
+            12 if matches!(family, Family::Renewed | Family::DesktopWindow) => {
+                [RenewedThenFailed, Good]
+            }
             45 if family == Family::SavedLogin => [Expired, Good],
             60..=65 => [Refused, Good],
             _ => [Good, Good],
@@ -660,7 +671,7 @@ async fn a_saved_login_reopens_an_expired_session_unattended() {
 
 #[tokio::test]
 async fn a_browser_profile_is_read_without_signing_in() {
-    ninety_days(Family::BrowserProfile).await;
+    ninety_days(Family::DesktopWindow).await;
 }
 
 #[tokio::test]

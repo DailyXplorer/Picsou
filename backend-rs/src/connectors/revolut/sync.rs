@@ -1,6 +1,5 @@
 //! RevolutSyncService: the on-demand discovery (harvest only, run in the background) and the
-//! confirm that persists the accounts the member picked, the remembered credentials of the
-//! revolut_session row, and the scheduler's unattended resync.
+//! confirm that persists the accounts the member picked, and the scheduler's unattended resync.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -15,13 +14,12 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::adapter::{self, Access, GENERIC_FAILURE, RevolutAccountData, RevolutTxn};
-use super::progress::{Credentials, DiscoveredRevolutAccount};
+use super::adapter::{self, GENERIC_FAILURE, RevolutAccountData, RevolutTxn};
+use super::progress::DiscoveredRevolutAccount;
 use crate::AppState;
 use crate::connectors::sidecar::jobs::Pool;
-use crate::connectors::sidecar::{
-    CallError, JobError, JobResult, SidecarHttp, SyncError, after_expiry,
-};
+use crate::connectors::sidecar::remote_view::{self, Viewport};
+use crate::connectors::sidecar::{CallError, JobError, SidecarHttp, SyncError};
 use crate::error::{AppError, AppResult};
 use crate::ledger::accounts::{self, NewAccount};
 use crate::ledger::categorize::{self, CategorizationContext};
@@ -32,6 +30,7 @@ use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
 use crate::ledger::sidecar_import;
 use crate::ledger::sync_values::clean;
 use crate::ledger::valuation::{self, SnapshotContext};
+use crate::native_sidecars::is_native_url;
 use crate::sync::history::{self, Event, Stage};
 use crate::sync::member_sync::Connector;
 
@@ -39,12 +38,49 @@ const PROVIDER: &str = "Revolut";
 const SOURCE: &str = "revolut";
 const SERVICE: &str = "revolut-auth";
 const WEBVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+/// The Desktop WebView closes after 5 minutes.
 const WEBVIEW_ATTEMPT_SECONDS: i64 = 360;
-const NO_SAVED_CREDENTIALS: &str =
-    "No saved Revolut credentials. Please enter your phone number and passcode.";
+/// The sidecar keeps a remote-browser attempt 10 minutes (the member may leave to read a code).
+const REMOTE_ATTEMPT_SECONDS: i64 = 660;
+/// Once the sidecar reports `FETCHING`, its 600 s attempt TTL is suspended while its `complete`
+/// hook harvests (bounded at `COMPLETE_TIMEOUT_SECONDS` = 900 s there), so a valid attempt can
+/// outlast `REMOTE_ATTEMPT_SECONDS`. 900 s plus a minute of margin keeps the pending entry alive.
+const REMOTE_FETCHING_ATTEMPT_SECONDS: i64 = 960;
+const REMOTE_NEEDS_SIGN_IN: &str = "Sign in to Revolut from the Sync page to refresh";
+
+/// Picsou Desktop: the interactive login runs in the app's own WebView, through the Tauri bridge.
+pub(super) fn is_desktop(state: &AppState) -> bool {
+    state.config.desktop.eq_ignore_ascii_case("true")
+}
+
+/// Server and Docker installs: the sidecar runs a real Firefox on a VNC display the browser views.
+fn remote_browser_available(state: &AppState) -> bool {
+    let base = state.connectors.base_url(SERVICE);
+    !base.is_empty() && !is_native_url(base)
+}
+
+/// Server and Docker installs: the member signs in through the remote browser and Picsou stores
+/// no credentials, so only an interactive sign-in refreshes the data.
+pub fn remote_login(state: &AppState) -> bool {
+    remote_browser_available(state) && !is_desktop(state)
+}
 
 pub fn webview_supported(state: &AppState) -> bool {
-    state.config.desktop.eq_ignore_ascii_case("true")
+    is_desktop(state) || remote_browser_available(state)
+}
+
+/// The sidecar path prefix of the interactive login: the Tauri bridge or the remote browser.
+fn webview_prefix(state: &AppState) -> &'static str {
+    if is_desktop(state) {
+        "/webview"
+    } else {
+        "/remote"
+    }
+}
+
+/// The sidecar keeps one Firefox profile per member, so the trusted-device cookie survives logins.
+fn profile_key(member_id: i64) -> String {
+    format!("member-{member_id}")
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +89,8 @@ struct PendingWebview {
     remember_session: bool,
     deadline: DateTime<Utc>,
     generation: u64,
+    /// Set on the first `FETCHING` poll, which extends the deadline once: later polls never move it.
+    harvest_extended: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +147,18 @@ impl WebviewLogins {
             })
     }
 
+    /// Lets a still-pending attempt of `member_id` live until `until`, once: the first `FETCHING`
+    /// poll fixes the bound, so polling cannot keep an attempt alive forever.
+    fn extend_deadline(&self, process_id: &str, member_id: i64, until: DateTime<Utc>) {
+        if let Some(pending) = self.maps().pending.get_mut(process_id)
+            && pending.member_id == member_id
+            && !pending.harvest_extended
+        {
+            pending.harvest_extended = true;
+            pending.deadline = pending.deadline.max(until);
+        }
+    }
+
     fn require_generation(&self, member_id: i64, generation: u64) -> Result<(), SyncError> {
         if self.generation(member_id) != generation {
             return Err(SyncError::with_code(
@@ -140,18 +190,27 @@ fn webview_logins(state: &AppState) -> Arc<WebviewLogins> {
         .local::<WebviewLogins>("revolut-webview")
 }
 
-/// The scheduled sweep of abandoned Revolut WebView logins and unconfirmed discovery credentials.
+/// The scheduled sweep of abandoned Revolut logins.
 pub fn evict_expired_pending_logins(state: &AppState) -> usize {
     let now = state.clock.now();
     webview_logins(state).evict_expired(now)
-        + state.connectors.seams.revolut_progress.evict_expired(now)
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebviewStartResponse {
     pub process_id: String,
     pub status: String,
+    /// True when the login runs in the sidecar's browser, which the client views over the
+    /// WebSocket; absent on Desktop.
+    pub remote_view: Option<bool>,
+}
+
+/// The optional body of the start request.
+#[derive(Debug, Default, Deserialize)]
+pub struct WebviewStartRequest {
+    pub viewport: Option<Viewport>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -189,7 +248,7 @@ fn require_webview(state: &AppState) -> AppResult<()> {
         Ok(())
     } else {
         Err(AppError::NotFound(
-            "Revolut interactive WebView login is only available in Picsou Desktop".to_owned(),
+            "Revolut interactive login is not available: no sidecar is configured".to_owned(),
         ))
     }
 }
@@ -201,12 +260,13 @@ static EXCHANGED_FROM_EUR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^exchanged[ \t\n\x0B\f\r]+from[ \t\n\x0B\f\r]+eur$").expect("regex")
 });
 
-/// StatusResponse: whether the connector has synced, remembers credentials, and when it last ran.
+/// StatusResponse: whether the connector has synced, how the member signs in, and when it last ran.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusResponse {
     pub connected: bool,
+    /// No login is stored any more. Kept for clients of an earlier release.
     pub remembered: bool,
     pub last_synced_at: Option<DateTime<Utc>>,
     /// Present and `true` only on Picsou Desktop where native OS WebView login is available.
@@ -214,14 +274,15 @@ pub struct StatusResponse {
     pub session_saved: Option<bool>,
     /// Present and `true` once a sync found no session Revolut accepts, until the member signs in.
     pub expired: Option<bool>,
+    /// Present and `true` only on server and Docker installs, where the member signs in through
+    /// the remote browser and no credentials are stored.
+    pub remote_login: Option<bool>,
 }
 
 #[derive(Debug, crate::db::DbFromRow)]
 pub(super) struct SessionRow {
     pub(super) id: i64,
     pub(super) webview_session_enc: Option<String>,
-    credentials_enc: Option<String>,
-    remember_credentials: bool,
     updated_at: DateTime<Utc>,
     last_synced_at: Option<DateTime<Utc>>,
     /// When a sync found no session that Revolut accepts. A sign-in clears it.
@@ -233,7 +294,7 @@ async fn find_session<'e>(
     member_id: i64,
 ) -> sqlx::Result<Option<SessionRow>> {
     crate::db::query_as(
-        "SELECT id, credentials_enc, remember_credentials, updated_at, last_synced_at, expires_at, webview_session_enc FROM revolut_session \
+        "SELECT id, updated_at, last_synced_at, expires_at, webview_session_enc FROM revolut_session \
          WHERE member_id = $1 ORDER BY id LIMIT 1",
     )
     .bind(member_id)
@@ -247,7 +308,7 @@ fn friendly(code: &str) -> &str {
     match code {
         "LOCAL_SESSION_MISSING" => "No usable Revolut session on this device. Reconnect Revolut.",
         "SESSION_EXPIRED" => {
-            "Your Revolut session has expired. Please reconnect with your phone number and passcode."
+            "Your Revolut session has expired. Please sign in to Revolut again from the Sync page."
         }
         "APPROVAL_TIMEOUT" => {
             "The mobile approval was not confirmed in time. Please try again and approve the push notification on your phone."
@@ -256,7 +317,7 @@ fn friendly(code: &str) -> &str {
             "Revolut is asking for a human verification (captcha) that Picsou cannot complete, so sign-in cannot continue. Please try again later."
         }
         "UPSTREAM_FORMAT_CHANGED" => {
-            "The Revolut sign-in didn't go through. Check your phone number and try again."
+            "The Revolut sign-in didn't go through. Please sign in to Revolut again from the Sync page."
         }
         "SYNC_IN_PROGRESS" => {
             "A Revolut sync is already running for this account. Please wait for it to finish before starting another."
@@ -274,81 +335,24 @@ pub(super) fn login_generation(state: &AppState, member_id: i64) -> u64 {
     webview_logins(state).generation(member_id)
 }
 
-/// A quick sync can refresh the browser profile without releasing the
-/// saved login. Only a member-initiated retry may use it after expiry.
-async fn quick_sync(
-    state: &AppState,
-    member_id: i64,
-    generation: u64,
-) -> JobResult<Vec<RevolutAccountData>> {
-    let no_login = || SyncError::uncoded(NO_SAVED_CREDENTIALS);
-    let initial = find_session(&state.db, member_id)
-        .await?
-        .ok_or_else(no_login)?;
-    if webview_supported(state) {
-        return adapter::sync(state, member_id, Access::Desktop(&initial)).await;
-    }
-    if !initial.remember_credentials || initial.credentials_enc.is_none() {
-        return Err(no_login().into());
-    }
-    let first = adapter::sync(state, member_id, Access::Profile).await;
-    after_expiry(first, async {
-        let current = find_session(&state.db, member_id).await?;
-        webview_logins(state).require_generation(member_id, generation)?;
-        let Some(encrypted) = current
-            .filter(|s| {
-                s.id == initial.id
-                    && s.remember_credentials
-                    && s.credentials_enc == initial.credentials_enc
-            })
-            .and_then(|s| s.credentials_enc)
-        else {
-            return Ok(None);
-        };
-        // Do not keep a second copy of the saved login until confirmation.
-        let credentials: Credentials = state
-            .crypto
-            .decrypt(&encrypted)
-            .ok()
-            .map(zeroize::Zeroizing::new)
-            .and_then(|plain| serde_json::from_str(&plain).ok())
-            .filter(|c: &Credentials| !c.phone.trim().is_empty() && !c.passcode.trim().is_empty())
-            .ok_or_else(no_login)?;
-        let data = adapter::sync(state, member_id, Access::AfterExpiry(&credentials)).await?;
-        history::record(state, member_id, Connector::Revolut, None, Event::Renewed).await;
-        Ok(Some(data))
-    })
-    .await
-}
-
 /// A WebView and a server discovery share the same lifetime. A disconnect
 /// invalidates both a queued request and a preview still being prepared.
-pub(super) async fn discover(
-    state: &AppState,
-    member_id: i64,
-    generation: u64,
-    phone_number: Option<String>,
-    passcode: Option<String>,
-) {
+pub(super) async fn discover(state: &AppState, member_id: i64, generation: u64) {
     let progress = &state.connectors.seams.revolut_progress;
     let logins = webview_logins(state);
     let outcome = JobError::caught(async {
         logins.require_generation(member_id, generation)?;
-        let credentials = phone_number
-            .zip(passcode)
-            .filter(|(phone, code)| {
-                !webview_supported(state) && !phone.trim().is_empty() && !code.trim().is_empty()
-            })
-            .map(|(phone, passcode)| Credentials { phone, passcode });
-        let harvested = match &credentials {
-            Some(login) => adapter::sync(state, member_id, Access::Interactive(login)).await?,
-            None => quick_sync(state, member_id, generation).await?,
+        // Only Desktop has a session to read with. A server hands over what the member's sign-in read.
+        let session = if is_desktop(state) {
+            let row = find_session(&state.db, member_id).await?;
+            let missing = super::desktop::MISSING;
+            Some(row.ok_or_else(|| SyncError::with_code(missing, missing))?)
+        } else {
+            None
         };
-        if credentials.is_some() {
-            history::record(state, member_id, Connector::Revolut, None, Event::SignedIn).await;
-        }
+        let harvested = adapter::sync(state, member_id, session.as_ref()).await?;
         let preview = build_preview(state, &harvested, member_id).await?;
-        Ok::<_, JobError>((harvested, preview, credentials))
+        Ok::<_, JobError>((harvested, preview))
     })
     .await;
     let _write = logins.write.lock().await;
@@ -357,15 +361,7 @@ pub(super) async fn discover(
         .map_err(JobError::from)
         .and(outcome)
     {
-        Ok((harvested, preview, credentials)) => {
-            progress.discovered(
-                member_id,
-                preview,
-                harvested,
-                credentials,
-                state.clock.now(),
-            );
-        }
+        Ok((harvested, preview)) => progress.discovered(member_id, preview, harvested),
         Err(JobError::Sync(error)) => {
             record_failure(state, member_id, Stage::Read, &error).await;
             progress.error(member_id, friendly(&error.message), error.code());
@@ -469,16 +465,15 @@ pub async fn confirm_sync(
     state: &AppState,
     member_id: i64,
     selected_external_ids: &[Option<String>],
-    remember: bool,
     voluntary: bool,
 ) -> AppResult<()> {
     let logins = webview_logins(state);
     let generation = logins.generation(member_id);
-    let (discovered, credentials) = state
+    let discovered = state
         .connectors
         .seams
         .revolut_progress
-        .take_pending(member_id, state.clock.now());
+        .take_pending(member_id);
     if discovered.is_empty() {
         return Err(SyncError::uncoded(
             "No Revolut accounts are pending import. Please run a sync again before importing.",
@@ -521,25 +516,7 @@ pub async fn confirm_sync(
         &categorization,
     )
     .await?;
-    if remember && credentials.is_none() {
-        // A profile read has no pending credentials. Keep the original
-        // ciphertext, just as when the confirmation window has elapsed.
-        let touched = crate::db::query(
-            "UPDATE revolut_session SET last_synced_at = $2, updated_at = $2, expires_at = NULL \
-             WHERE member_id = $1",
-        )
-        .bind(member_id)
-        .bind(state.clock.now())
-        .execute(&mut tx)
-        .await?
-        .rows_affected();
-        if touched == 0 {
-            apply_post_sync_session_state(state, &mut tx.as_handle(), member_id, None).await?;
-        }
-    } else {
-        let remembered = credentials.as_ref().filter(|_| remember);
-        apply_post_sync_session_state(state, &mut tx.as_handle(), member_id, remembered).await?;
-    }
+    mark_confirmed(state, &mut tx.as_handle(), member_id).await?;
     tx.commit().await?;
     drop(write);
     history::record(state, member_id, Connector::Revolut, None, Event::Synced).await;
@@ -631,54 +608,36 @@ async fn persist_selected(
     Ok(updated)
 }
 
-/// The row is upserted with a fresh lastSyncedAt after every successful sync, remember or not:
-/// it marks that the on-demand connector has produced this member's pockets. Remembered
-/// credentials are stored encrypted; otherwise any earlier ones are cleared.
-async fn apply_post_sync_session_state(
+/// The row says that the member confirmed an import, and when. It holds no phone number or passcode:
+/// what an older release stored goes.
+async fn mark_confirmed(
     state: &AppState,
     conn: &mut DbHandle<'_>,
     member_id: i64,
-    remembered: Option<&Credentials>,
 ) -> AppResult<()> {
-    let credentials_enc = match remembered {
-        Some(credentials) => {
-            let json = serde_json::to_string(credentials).map_err(|_| {
-                AppError::from(SyncError::uncoded("Failed to store Revolut credentials."))
-            })?;
-            Some(state.crypto.encrypt(&json)?)
-        }
-        None => None,
-    };
     let now = state.clock.now();
-    match find_session(&mut *conn, member_id).await? {
-        Some(session) => {
-            crate::db::query(
-                "UPDATE revolut_session SET credentials_enc = $2, remember_credentials = $3, \
-                 last_synced_at = $4, updated_at = $4, expires_at = NULL WHERE id = $1",
-            )
-            .bind(session.id)
-            .bind(&credentials_enc)
-            .bind(remembered.is_some())
-            .bind(now)
-            .execute(&mut *conn)
-            .await?;
-        }
-        None => {
-            if members::find_by_id(&mut *conn, member_id).await?.is_none() {
-                return Err(AppError::NotFound("Family member not found".to_owned()));
-            }
-            crate::db::query(
-                "INSERT INTO revolut_session (member_id, credentials_enc, remember_credentials, \
-                 last_synced_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $4, $4)",
-            )
-            .bind(member_id)
-            .bind(&credentials_enc)
-            .bind(remembered.is_some())
-            .bind(now)
-            .execute(&mut *conn)
-            .await?;
-        }
+    let updated = crate::db::query(
+        "UPDATE revolut_session SET credentials_enc = NULL, remember_credentials = FALSE, \
+         last_synced_at = $2, updated_at = $2, expires_at = NULL WHERE member_id = $1",
+    )
+    .bind(member_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    if updated.rows_affected() > 0 {
+        return Ok(());
     }
+    if members::find_by_id(&mut *conn, member_id).await?.is_none() {
+        return Err(AppError::NotFound("Family member not found".to_owned()));
+    }
+    crate::db::query(
+        "INSERT INTO revolut_session (member_id, last_synced_at, created_at, updated_at) \
+         VALUES ($1, $2, $2, $2)",
+    )
+    .bind(member_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -973,24 +932,54 @@ fn map_bridge_call_error(err: CallError) -> AppError {
     }
 }
 
+/// The checks before the browser is wired to the sidecar's display: the remote browser exists
+/// (not Desktop) and the attempt is the member's own and still open. Every refusal is a 404, so
+/// another member's id is indistinguishable from an unknown one.
+pub fn authorize_remote_view(state: &AppState, process_id: &str, member_id: i64) -> AppResult<()> {
+    if is_desktop(state) || !remote_browser_available(state) {
+        return Err(AppError::NotFound(
+            "Revolut remote browser is not available".to_owned(),
+        ));
+    }
+    webview_logins(state)
+        .owned_attempt(process_id, member_id, state.clock.now())
+        .map(|_| ())
+        .map_err(|_| AppError::NotFound("Revolut sign-in attempt not found".to_owned()))
+}
+
+/// The sidecar's WebSocket endpoint of the attempt's display, and the key it expects.
+pub fn remote_view_target(state: &AppState, process_id: &str) -> (String, Option<String>) {
+    let base = state.connectors.base_url(SERVICE);
+    let url = format!(
+        "{}/remote/view/{process_id}",
+        remote_view::websocket_url(base)
+    );
+    (url, state.connectors.api_key().map(str::to_owned))
+}
+
 pub async fn start_webview(
     state: &AppState,
     member_id: i64,
+    viewport: Option<Viewport>,
     remember_session: bool,
 ) -> AppResult<WebviewStartResponse> {
     require_webview(state)?;
     let logins = webview_logins(state);
     let generation = logins.generation(member_id);
+    let desktop = is_desktop(state);
+    let body = if desktop {
+        json!({ "memberId": member_id.to_string(), "rememberSession": remember_session })
+    } else {
+        let mut body = json!({ "profileKey": profile_key(member_id) });
+        if let Some(viewport) = viewport {
+            body["viewport"] = json!(viewport);
+        }
+        body
+    };
+    let path = format!("{}/start", webview_prefix(state));
     let http = SidecarHttp::new(state, SERVICE, PROVIDER);
     let raw = http
-        .send(
-            Method::POST,
-            "/webview/start",
-            Some(
-                &json!({ "memberId": member_id.to_string(), "rememberSession": remember_session }),
-            ),
-            WEBVIEW_TIMEOUT,
-        )
+        .send(Method::POST, &path, Some(&body), WEBVIEW_TIMEOUT)
         .await
         .map_err(map_bridge_call_error)?;
     if !raw.is_success() {
@@ -1021,8 +1010,14 @@ pub async fn start_webview(
                     PendingWebview {
                         member_id,
                         remember_session,
-                        deadline: now + chrono::Duration::seconds(WEBVIEW_ATTEMPT_SECONDS),
+                        deadline: now
+                            + chrono::Duration::seconds(if desktop {
+                                WEBVIEW_ATTEMPT_SECONDS
+                            } else {
+                                REMOTE_ATTEMPT_SECONDS
+                            }),
                         generation,
+                        harvest_extended: false,
                     },
                 );
                 Ok(())
@@ -1034,7 +1029,11 @@ pub async fn start_webview(
         cancel_bridge_webview(state, &process_id).await;
         return Err(err.into());
     }
-    Ok(WebviewStartResponse { process_id, status })
+    Ok(WebviewStartResponse {
+        process_id,
+        status,
+        remote_view: (!desktop).then_some(true),
+    })
 }
 
 async fn cancel_bridge_webview(state: &AppState, process_id: &str) {
@@ -1042,7 +1041,7 @@ async fn cancel_bridge_webview(state: &AppState, process_id: &str) {
         return;
     }
     let http = SidecarHttp::new(state, SERVICE, PROVIDER);
-    let path = format!("/webview/cancel/{process_id}");
+    let path = format!("{}/cancel/{process_id}", webview_prefix(state));
     let _ = http
         .send::<Value>(Method::POST, &path, Some(&json!({})), WEBVIEW_TIMEOUT)
         .await;
@@ -1058,7 +1057,7 @@ pub async fn poll_webview_status(
     let logins = webview_logins(state);
     let current = logins.owned_attempt(process_id, member_id, state.clock.now())?;
     let http = SidecarHttp::new(state, SERVICE, PROVIDER);
-    let path = format!("/webview/status/{process_id}");
+    let path = format!("{}/status/{process_id}", webview_prefix(state));
     let raw = http
         .send::<()>(Method::GET, &path, None, WEBVIEW_TIMEOUT)
         .await
@@ -1082,11 +1081,25 @@ pub async fn poll_webview_status(
     })?;
     let status = bridge.status.unwrap_or_else(|| "FAILED".to_owned());
     match status.as_str() {
-        "WAITING_LOGIN" | "FETCHING" => Ok(WebviewStatusResponse {
+        "WAITING_LOGIN" => Ok(WebviewStatusResponse {
             status,
             error_code: None,
             session: None,
         }),
+        "FETCHING" => {
+            if remote_login(state) {
+                logins.extend_deadline(
+                    process_id,
+                    member_id,
+                    state.clock.now() + chrono::Duration::seconds(REMOTE_FETCHING_ATTEMPT_SECONDS),
+                );
+            }
+            Ok(WebviewStatusResponse {
+                status,
+                error_code: None,
+                session: None,
+            })
+        }
         "CANCELLED" => {
             logins.remove(process_id);
             Ok(WebviewStatusResponse {
@@ -1133,7 +1146,7 @@ pub async fn poll_webview_status(
                 if progress.start_if_idle(member_id, state.clock.now()) {
                     let task_state = state.clone();
                     let submitted = state.connectors.jobs.submit("REVOLUT", pool, async move {
-                        discover(&task_state, member_id, current.generation, None, None).await;
+                        discover(&task_state, member_id, current.generation).await;
                     });
                     if submitted.is_err() {
                         tracing::warn!(
@@ -1189,28 +1202,30 @@ pub async fn cancel_webview(
     Ok(WebviewCancelResponse { cancelled: true })
 }
 
-/// `connected` once the member has completed a sidecar sync (the revolut_session row) or, in
-/// server mode, already has Revolut wallets from a past sync. In Desktop mode only the session row
-/// counts so forgetting the connection returns the tab to the WebView connect card while keeping
+/// `connected` once the member has completed a sidecar sync (the revolut_session row) or, with no
+/// interactive login available, already has Revolut wallets from a past sync. With a Desktop or
+/// remote-browser login only the session row counts so forgetting the connection returns the tab to the WebView connect card while keeping
 /// previously imported wallets.
 pub async fn get_status(state: &AppState, member_id: i64) -> AppResult<StatusResponse> {
     let session = find_session(&state.db, member_id).await?;
-    let is_desktop = webview_supported(state);
-    let has_wallets = !is_desktop
+    let webview = webview_supported(state);
+    let remote = remote_login(state);
+    let has_wallets = !webview
         && !accounts::find_revolut_wallets(&state.db, member_id)
             .await?
             .is_empty();
     Ok(StatusResponse {
         connected: session.is_some() || has_wallets,
-        remembered: session.as_ref().is_some_and(|s| s.remember_credentials),
-        session_saved: is_desktop.then(|| {
+        remembered: false,
+        session_saved: is_desktop(state).then(|| {
             session
                 .as_ref()
                 .is_some_and(|s| s.webview_session_enc.is_some())
         }),
         expired: session.as_ref().and_then(|s| s.expires_at).map(|_| true),
         last_synced_at: session.and_then(|s| s.last_synced_at),
-        webview_login_supported: is_desktop.then_some(true),
+        webview_login_supported: webview.then_some(true),
+        remote_login: remote.then_some(true),
     })
 }
 
@@ -1244,20 +1259,119 @@ pub async fn disconnect(state: &AppState, member_id: i64) -> AppResult<()> {
             .send::<Value>(Method::DELETE, &path, None, Duration::from_secs(5))
             .await;
     }
+    forget_remote_profile(state, member_id).await;
     tracing::info!("Revolut session cleared for member {member_id}");
     Ok(())
 }
 
-/// Reuse a confirmed Desktop session or an opted-in server profile. The WebView
-/// creates its marker before the member has confirmed their first import.
+/// Best effort: asks the sidecar to remove the member's Firefox profile (and its trusted-device
+/// cookie) once the connection is removed. The connection is removed whatever the sidecar
+/// answers, so a failure is only logged; [`reconcile_remote_profiles`] retries it later.
+async fn forget_remote_profile(state: &AppState, member_id: i64) {
+    if is_desktop(state) || !remote_browser_available(state) {
+        return;
+    }
+    let http = SidecarHttp::new(state, SERVICE, PROVIDER);
+    let body = json!({ "profileKey": profile_key(member_id) });
+    match http
+        .send(Method::POST, "/remote/forget", Some(&body), WEBVIEW_TIMEOUT)
+        .await
+    {
+        Ok(response) if response.is_success() => {}
+        Ok(response) => tracing::warn!(
+            "Revolut remote profile was not deleted (member={member_id}; status={})",
+            response.status.as_u16()
+        ),
+        Err(error) => tracing::warn!(
+            "Revolut remote profile was not deleted (member={member_id}; sidecar unreachable: {})",
+            call_error_kind(&error)
+        ),
+    }
+}
+
+/// Idempotent retry of every failed [`forget_remote_profile`]: tells the sidecar which profiles
+/// to keep (one per member that still has a Revolut session) and it deletes the others, except the
+/// ones a login is using or has just touched. Returns how many it deleted, or `None` when it did
+/// not run (Desktop, no remote browser) or failed, which is logged without the sidecar's text.
+///
+/// The keep list comes from the database only: when that query fails nothing is sent, because an
+/// empty list by mistake would delete every member's profile.
+pub async fn reconcile_remote_profiles(state: &AppState) -> Option<u64> {
+    if is_desktop(state) || !remote_browser_available(state) {
+        return None;
+    }
+    let members: Vec<i64> = match crate::db::query_scalar("SELECT member_id FROM revolut_session")
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(members) => members,
+        Err(error) => {
+            tracing::warn!(
+                "Revolut remote profile reconcile skipped, sessions not listed: {error}"
+            );
+            return None;
+        }
+    };
+    let keep: Vec<String> = members.into_iter().map(profile_key).collect();
+    let http = SidecarHttp::new(state, SERVICE, PROVIDER);
+    let body = json!({ "keep": keep });
+    match http
+        .send(
+            Method::POST,
+            "/remote/reconcile",
+            Some(&body),
+            WEBVIEW_TIMEOUT,
+        )
+        .await
+    {
+        Ok(response) if response.is_success() => {
+            let deleted = response
+                .json::<Value>()
+                .ok()
+                .and_then(|body| body.get("deleted").and_then(Value::as_u64))
+                .unwrap_or(0);
+            if deleted > 0 {
+                tracing::info!("Revolut remote profile reconcile deleted {deleted}");
+            }
+            Some(deleted)
+        }
+        Ok(response) => {
+            tracing::warn!(
+                "Revolut remote profile reconcile failed (status={})",
+                response.status.as_u16()
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                "Revolut remote profile reconcile failed (sidecar unreachable: {})",
+                call_error_kind(&error)
+            );
+            None
+        }
+    }
+}
+
+/// The kind of a failed sidecar call, never its text (it may carry URLs).
+fn call_error_kind(error: &CallError) -> &'static str {
+    match error {
+        CallError::Unauthorized(_) => "key refused",
+        CallError::Timeout => "timeout",
+        CallError::Unreachable => "unreachable",
+        CallError::Transport(_) => "transport",
+    }
+}
+
+/// Reads a Desktop session whose first import the member confirmed: the WebView creates the row before
+/// that. On a server only the member can refresh Revolut.
 pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncResult {
     let session = match find_session(&state.db, member_id).await {
-        Ok(Some(row))
-            if row.last_synced_at.is_some()
-                && (row.remember_credentials || webview_supported(state)) =>
-        {
-            row
+        // The sidecar serves its harvest once, right after an interactive sign-in: a scheduled
+        // call would only be refused, so never make it.
+        Ok(Some(_)) if remote_login(state) => {
+            return result(SyncStatus::NeedsReauth, REMOTE_NEEDS_SIGN_IN);
         }
+        Ok(Some(row)) if is_desktop(state) && row.last_synced_at.is_some() => row,
         Ok(_) => {
             return result(
                 SyncStatus::SkippedNotConnected,
@@ -1275,7 +1389,7 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
     if session.expires_at.is_some() {
         return SourceSyncResult::from_sync_exception(SOURCE, Some("SESSION_EXPIRED"), None);
     }
-    // The accounts the member is choosing from come from the same browser profile.
+    // The accounts the member is choosing from come from the same session.
     let progress = &state.connectors.seams.revolut_progress;
     if progress.status(member_id, state.clock.now()).running {
         return result(SyncStatus::Queued, "Import already in progress");
@@ -1349,12 +1463,7 @@ async fn unattended_sync(
     session: &SessionRow,
     stage: &mut Stage,
 ) -> Result<bool, JobError> {
-    let access = if webview_supported(state) {
-        Access::Desktop(session)
-    } else {
-        Access::Profile
-    };
-    let harvested = match adapter::sync(state, member_id, access).await {
+    let harvested = match adapter::sync(state, member_id, Some(session)).await {
         Ok(harvested) => harvested,
         Err(JobError::Sync(mut error)) => {
             error.message = friendly(&error.message).to_owned();
@@ -1370,13 +1479,12 @@ async fn unattended_sync(
     // snapshot. Claim the existing row before writing accounts, never upsert it.
     let updated = crate::db::query(
         "UPDATE revolut_session SET last_synced_at = $1, updated_at = $1 \
-         WHERE id = $2 AND member_id = $3 AND updated_at = $4 AND remember_credentials = $5",
+         WHERE id = $2 AND member_id = $3 AND updated_at = $4",
     )
     .bind(state.clock.now())
     .bind(session.id)
     .bind(member_id)
     .bind(session.updated_at)
-    .bind(session.remember_credentials)
     .execute(&mut tx)
     .await?;
     if updated.rows_affected() != 1 {

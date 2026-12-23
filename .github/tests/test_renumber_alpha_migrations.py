@@ -18,9 +18,11 @@ renumber_alpha = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(renumber_alpha)
 
 SQLITE_DIR = ROOT / "backend-rs/src/db/sqlite"
-# What alpha 10 calls 23 to 25, by name: the numbers in this checkout keep moving with main.
-ALPHA = ["revolut_webview_session", "enable_banking_continuity", "sync_history"]
+# The alpha's own migrations, by name: the numbers in this checkout keep moving with main.
+ALPHA = ["revolut_webview_session", "enable_banking_continuity", "sync_history", "sync_connection"]
+# Alpha 8 and 10 were built on main's V22, alpha 11 on its V24.
 LAST_SHARED = 22
+ALPHA_11 = (24, 4)
 
 
 def scripts():
@@ -74,11 +76,11 @@ class RenumberAlphaMigrationsTest(unittest.TestCase):
         self.db = Path(folder.name) / "picsou.db"
         self.current = scripts()
 
-    def alpha(self, steps):
+    def alpha(self, steps, last_shared=LAST_SHARED):
         """A database of the alpha: the shared migrations, then its first `steps` own ones."""
         by_slug = {slug: sql for _, slug, sql in self.current}
-        shared = [m for m in self.current if m[0] <= LAST_SHARED]
-        own = [(LAST_SHARED + 1 + i, slug, by_slug[slug]) for i, slug in enumerate(ALPHA[:steps])]
+        shared = [m for m in self.current if m[0] <= last_shared]
+        own = [(last_shared + 1 + i, slug, by_slug[slug]) for i, slug in enumerate(ALPHA[:steps])]
         with connect(self.db) as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             migrate(conn, shared + own)
@@ -89,7 +91,7 @@ class RenumberAlphaMigrationsTest(unittest.TestCase):
                 " (20, 2, 'Courant', 'CHECKING', 'Test Bank', 'EUR', '200', 0);"
                 "INSERT INTO sidecar_session (bank, member_id, session_state) VALUES ('BNP', 1, 'state-a');"
                 "UPDATE account SET eb_savings_key = 'key-a' WHERE id = 10;")
-            if steps == 3:
+            if steps >= 3:
                 conn.execute("INSERT INTO sync_history (member_id, source, occurred_at, kind)"
                              " VALUES (1, 'bnp', '2026-01-01T08:00:00Z', 'synced')")
 
@@ -102,17 +104,18 @@ class RenumberAlphaMigrationsTest(unittest.TestCase):
         )
 
     def test_an_alpha_database_starts_again_with_its_data(self):
-        for steps in (2, 3):  # alpha 8 stops before the sync history, alpha 10 has it
-            with self.subTest(steps=steps):
+        # Alpha 8 stops before the sync history, alpha 10 has it, alpha 11 names its connections too.
+        for last_shared, steps in ((LAST_SHARED, 2), (LAST_SHARED, 3), ALPHA_11):
+            with self.subTest(last_shared=last_shared, steps=steps):
                 self.db.unlink(missing_ok=True)
-                self.alpha(steps)
+                self.alpha(steps, last_shared)
                 with connect(self.db) as conn, self.assertRaisesRegex(ValueError, "checksum mismatch"):
                     migrate(conn, self.current)
 
                 moves, copy = renumber_alpha.renumber(self.db)
 
                 numbers = {slug: str(version) for version, slug, _ in self.current}
-                self.assertEqual(moves, {str(LAST_SHARED + 1 + i): numbers[s] for i, s in enumerate(ALPHA[:steps])})
+                self.assertEqual(moves, {str(last_shared + 1 + i): numbers[s] for i, s in enumerate(ALPHA[:steps])})
                 self.assertEqual(stat.S_IMODE(copy.stat().st_mode), 0o600)
                 with connect(self.db) as conn, connect(":memory:") as fresh:
                     migrate(conn, self.current)
@@ -122,7 +125,7 @@ class RenumberAlphaMigrationsTest(unittest.TestCase):
                     accounts, sessions, history = self.data(conn)
                 self.assertEqual(accounts, [(10, 1, "Livret", "100", "key-a"), (20, 2, "Courant", "200", None)])
                 self.assertEqual(sessions, [("BNP", 1, "state-a")])
-                self.assertEqual(len(history), 1 if steps == 3 else 0)
+                self.assertEqual(len(history), 1 if steps >= 3 else 0)
                 # A second run finds nothing left to move and makes no copy.
                 self.assertEqual(renumber_alpha.renumber(self.db), ({}, None))
 

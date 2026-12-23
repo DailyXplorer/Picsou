@@ -66,17 +66,18 @@ fn push_reader(lines: &mut Vec<String>, source: &str, result: Result<Vec<String>
 
 async fn revolut(state: &AppState, member_id: i64) -> Result<Vec<String>, sqlx::Error> {
     // A WebView creates a marker before its first confirmed import.
-    let row: Option<(bool, bool, Option<DateTime<Utc>>)> = crate::db::query_as(
-        "SELECT remember_credentials, expires_at IS NOT NULL, last_synced_at FROM revolut_session \
+    let row: Option<(bool, Option<DateTime<Utc>>)> = crate::db::query_as(
+        "SELECT expires_at IS NOT NULL, last_synced_at FROM revolut_session \
          WHERE member_id = $1 AND last_synced_at IS NOT NULL ORDER BY id LIMIT 1",
     )
     .bind(member_id)
     .fetch_optional(&state.db)
     .await?;
-    let Some((remembered, expired, last_synced_at)) = row else {
+    let Some((expired, last_synced_at)) = row else {
         return Ok(vec![line("revolut", "NOT_CONNECTED", None, false, None)]);
     };
-    let detail = (!remembered).then_some("credentials not remembered");
+    let detail = crate::connectors::revolut::remote_login(state)
+        .then_some("sign in from the Sync page to refresh");
     Ok(vec![line(
         "revolut",
         "CONNECTED",

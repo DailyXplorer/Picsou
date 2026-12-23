@@ -490,7 +490,7 @@ export function useDisconnectLouve() {
 }
 
 // ---------------------------------------------------------------------------
-// Revolut (on-demand phone+passcode sync)
+// Revolut (interactive sign-in, then discovery and confirm)
 // ---------------------------------------------------------------------------
 
 export function useRevolutStatus() {
@@ -513,7 +513,7 @@ export function useSyncProgress(provider: 'revolut', enabled: boolean) {
 
 export function useStartRevolutSync() {
   return useInvalidatingMutation({
-    mutationFn: (body: { phoneNumber?: string; passcode?: string }) => revolutApi.startSync(body),
+    mutationFn: () => revolutApi.startSync(),
     writesTo: ['sync', 'revolut', 'progress'],
   })
 }
@@ -522,13 +522,11 @@ export function useConfirmRevolutSync() {
   return useInvalidatingMutation({
     mutationFn: ({
       selectedExternalIds,
-      remember,
       voluntary,
     }: {
       selectedExternalIds: string[]
-      remember: boolean
       voluntary: boolean
-    }) => revolutApi.confirmSync(selectedExternalIds, remember, voluntary),
+    }) => revolutApi.confirmSync(selectedExternalIds, voluntary),
     invalidates: [syncKeys.revolut(), ...ACCOUNT_VIEWS],
   })
 }

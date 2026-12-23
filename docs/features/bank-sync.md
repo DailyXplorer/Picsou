@@ -444,7 +444,7 @@ A disconnected or replaced session takes its own history with it.
 The integration test `a_week_of_scheduled_reads_isolates_bnp_expiry_from_revolut`
 advances the app clock by seven days, polling twice per day. It checks
 session rotation and expiry at BNP alongside a temporary outage and a final
-profile expiry at Revolut. These are simulated responses. They do not predict
+expiry of the Desktop session at Revolut. These are simulated responses. They do not predict
 how long either bank will accept a session.
 
 To measure a real session locally, record only the sign-in time, the last
@@ -531,8 +531,8 @@ when its step ends and holds no rule of its own about who takes part.
 - Enable Banking waits for Revolut, which must own its IBANs first. The other
   banks do not: a Revolut read can take minutes. Finary runs last, since it maps
   its accounts onto those the banks imported.
-- A round never signs in where a bank would ask the member to confirm. A remembered
-  Revolut login is only sent again by Revolut's own button.
+- A round never signs in where a bank would ask the member to confirm. Only
+  Revolut's own button opens a Revolut sign-in.
 - A failed source does not stop the others. Crypto platforms, wallets and Revolut
   keep no failure their row could read, so the dialog takes theirs from the round.
 - A round lives in memory. It goes on when the dialog closes and ends with the app.
@@ -555,7 +555,7 @@ waits for another. A new connector read directly wraps its import in `flights.jo
 
 - A new sign-in releases the key: a sync asked afterwards uses the new access.
 - Revolut's daily read answers "queued" while the member is choosing accounts, because
-  both use one browser profile. A read whose session was replaced or removed meanwhile
+  both use one session. A read whose session was replaced or removed meanwhile
   writes nothing and counts as skipped, not as a refusal by the bank.
 
 #### Sync history
@@ -614,7 +614,8 @@ a session: only the table of a running instance does.
 | Token or key | Wise, SimpleFIN, IBKR, crypto exchanges | The token as given | None announced | The member revokes it or it is refused |
 | Renewed session | BNP Paribas and Hello bank!, Caisse d'Épargne, Banque Populaire, Natixis, La Première Brique, American Express, La Banque Postale, Bricks, Yomoni, Louve Invest | The latest state the bank returned | None announced | The bank refuses the state |
 | Session with a saved login | American Express, BoursoBank, CIC, CMES, CORUM | Session, encrypted login | None announced | The bank asks for a second factor |
-| Browser profile | Revolut | The sidecar's profile | None announced | The bank refuses the profile; a scheduled sync never signs in |
+| App window | Revolut on Desktop | The latest session the bank returned, when the member keeps it | None announced | The bank refuses the session; a scheduled sync never signs in |
+| Remote browser | Revolut on a server | Nothing to read with | Right after the import | Each import: the member signs in again |
 | Stored session | Trade Republic, DEGIRO, Fortuneo, Amundi, Bourse Direct, Sofidy | Session | None announced | The bank refuses the session |
 | Public address | Wallets | Nothing secret | None | Never |
 
@@ -696,11 +697,11 @@ the final read fails, the new session survives and the last successful
 import time stays unchanged. If stale recovery has already queued the
 next attempt, the previous worker cannot fail that attempt.
 
-Revolut shares the `after_expiry` decision with the template for
-[interactive quick sync](revolut-sidecar.md#how-it-works). Its sidecar owns
-the browser profile. A scheduled sync can refresh that profile but cannot
-use a saved passcode. BNP and Hello bank! use only the verified cookie
-path above. Confirmed expiry requires a new sign-in.
+Revolut stores no login. On Desktop each read uses the saved WebView session and
+keeps the newer one it returns. On a server only
+[a sign-in in the remote browser](revolut-sidecar.md#how-it-works) reads the accounts.
+BNP and Hello bank! use only the verified cookie path above. For both, a
+confirmed expiry requires a new sign-in.
 
 For a new connector, use the full template only if its existing login flow supports
 unattended renewal. Keep login attempts out of the read callback. A source
@@ -1115,7 +1116,7 @@ Because the text fields (Application ID + Redirect URI) live in Postgres while t
   needs one successful read with this identifier before the uid changes.
   Without a reliable match a new account can still appear. The feature
   cannot import a passbook the bank does not share.
-  PostgreSQL V179 and SQLite V26 add the optional digest and deadline.
+  PostgreSQL V180 and SQLite V27 add the optional digest and deadline.
 - **A business bank in the list can still fail at authorization**: Enable Banking
   lets an ASPSP declare `required_psu_headers` that must accompany `/auth`.
   Picsou does not send them, so a business bank may now be *findable* yet fail

@@ -1,5 +1,5 @@
-//! RevolutAdapter: the revolut-auth sidecar's `POST /sync`, which reuses a live per-member browser
-//! profile or logs in with a mobile push approval before harvesting, and the best-effort poll of
+//! RevolutAdapter: `POST /sync`, which returns what the member's sign-in allows (the harvest of the
+//! remote browser on a server, the WebView session on Picsou Desktop), and the best-effort poll of
 //! its `GET /progress/{member}` while that call blocks. This sidecar answers bare statuses, not the
 //! `detail` code contract, so it is called through SidecarHttp directly.
 
@@ -14,7 +14,8 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use super::desktop;
-use super::progress::{Credentials, PhaseUpdate};
+use super::progress::PhaseUpdate;
+use super::sync::SessionRow;
 use crate::AppState;
 use crate::connectors::sidecar::{CallError, JobError, SidecarHttp, SyncError};
 use crate::error::AppError;
@@ -105,19 +106,12 @@ fn unexpected(message: impl Into<String>) -> JobError {
     JobError::App(AppError::Internal(message.into()))
 }
 
-/// The scheduler and Desktop can only use the profile. A manual renewal
-/// has already tried it, so it must not repeat the token request.
-pub(super) enum Access<'a> {
-    Profile,
-    Desktop(&'a super::sync::SessionRow),
-    Interactive(&'a Credentials),
-    AfterExpiry(&'a Credentials),
-}
-
+/// Reads what the member's last sign-in allows. It never signs in: only the member can, in the Desktop
+/// window or the remote browser.
 pub async fn sync(
     state: &AppState,
     member_id: i64,
-    access: Access<'_>,
+    session: Option<&SessionRow>,
 ) -> Result<Vec<RevolutAccountData>, JobError> {
     tracing::info!("Requesting Revolut sync via revolut-auth sidecar for member {member_id}");
     let http = SidecarHttp::new(state, SERVICE, "Revolut");
@@ -126,22 +120,8 @@ pub async fn sync(
         http.clone(),
         member_id,
     )));
-    let login = match access {
-        Access::Profile | Access::Desktop(_) => None,
-        Access::Interactive(c) | Access::AfterExpiry(c) => Some(c),
-    };
-    let mut body = json!({
-        "phoneNumber": login.map_or("", |c| c.phone.as_str()),
-        "passcode": login.map_or("", |c| c.passcode.as_str()),
-        "memberId": member_id.to_string(),
-        "allowLogin": login.is_some(),
-    });
-    if matches!(access, Access::AfterExpiry(_)) {
-        body["loginAfterExpiry"] = Value::Bool(true);
-    }
-    if let Access::Desktop(row) = access
-        && let Some(saved) = &row.webview_session_enc
-    {
+    let mut body = json!({ "memberId": member_id.to_string() });
+    if let Some(saved) = session.and_then(|row| row.webview_session_enc.as_deref()) {
         body["sessionState"] = Value::String(desktop::restore(state, member_id, saved)?);
     }
     let response = match http
@@ -157,7 +137,7 @@ pub async fn sync(
         }
     };
     if !response.is_success() {
-        if let Access::Desktop(row) = access
+        if let Some(row) = session
             && response.status == StatusCode::UNAUTHORIZED
         {
             let reason = response.json::<Value>().ok();
@@ -171,15 +151,6 @@ pub async fn sync(
                 return Err(sync_error(GENERIC_FAILURE));
             }
         }
-        // A proxy can answer 401 too. Only the server adapter's explicit
-        // profile expiry is permission to try a saved interactive login.
-        if matches!(access, Access::Profile)
-            && !super::sync::webview_supported(state)
-            && response.status == StatusCode::UNAUTHORIZED
-            && response.json::<Value>().ok() != Some(json!({"error":"SESSION_EXPIRED"}))
-        {
-            return Err(sync_error(GENERIC_FAILURE));
-        }
         return Err(map_status(response.status, member_id));
     }
     if response.body.iter().all(u8::is_ascii_whitespace) {
@@ -188,7 +159,7 @@ pub async fn sync(
     let node: Value = response
         .json()
         .map_err(|_| unexpected("revolut-auth sidecar answered malformed JSON"))?;
-    if let Access::Desktop(row) = access {
+    if let Some(row) = session {
         if let Some(next) = node.get("sessionState").and_then(Value::as_str) {
             desktop::replace(state, member_id, row, Some(next)).await?;
             if row.webview_session_enc.is_some() && body["sessionState"].as_str() != Some(next) {

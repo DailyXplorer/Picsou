@@ -89,7 +89,7 @@ case "$*" in
     *"config --services") exec "$REAL_DOCKER" "$@" ;;
     "image inspect picsou-local:"*) test -e "${3#*:}" ;;
     "image load --input "*) touch "${4%.tar.gz}-$REVISION" ;;
-    *"up -d --no-build --wait --pull never") echo "$PICSOU_SINGLE_IMAGE $PICSOU_ALPHA_IMAGE" ;;
+    *"up -d --no-build --wait --pull never") echo "$PICSOU_SINGLE_IMAGE ${PICSOU_ALPHA_IMAGE:-}" ;;
     *) exit 2 ;;
 esac
 """)
@@ -158,7 +158,7 @@ def test_packaged_alpha_uses_matching_images_and_persists_setup(alpha, tmp_path)
 
 
 @pytest.mark.skipif(not IMAGE, reason="Needs the built alpha image")
-def test_camoufox_renders_offline_as_revolut(alpha):
+def test_camoufox_renders_offline_as_bnp(alpha):
     run, _ = alpha
     # Worker health only tests the HTTP server. Exercise both profile reuse
     # and interactive rendering without a network or a member's profile.
@@ -168,10 +168,10 @@ import os, runpy, sys, tempfile
 sys.path.append("/app")
 from browser import Adapter, display
 os.environ["HOME"] = os.environ["TMPDIR"] = tempfile.mkdtemp()
-with display(Adapter("revolut", 8010, "camoufox")):
+with display(Adapter("bnp", 8017, "camoufox")):
     runpy.run_path("/smoke.py", run_name="__main__")
 """
-    out = run("docker", "run", "--rm", "--init", "--network", "none", "--user", "999:8010",
+    out = run("docker", "run", "--rm", "--init", "--network", "none", "--user", "8017:8017",
               "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
               "--shm-size=512m", "--tmpfs", "/tmp:mode=1777,nosuid,nodev,size=512m",
               "--tmpfs", "/tmp/.X11-unix:mode=1777,nosuid,nodev,size=1m",
@@ -246,8 +246,8 @@ def test_switch_engines_without_restarting_the_app(alpha, tmp_path):
         assert live == {"app": app, "browser": live["browser"]}
         browser = live["browser"]
         run("docker", "exec", browser, "python", "-I", "-c", probe, *sorted(selected))
-        for users, path in (({"amex"}, "/usr/bin/firefox"), ({"tr"}, "/opt/playwright-browsers"),
-                            ({"bnp", "revolut"}, "/opt/camoufox-cache")):
+        for users, path in (({"amex", "revolut"}, "/usr/bin/firefox"), ({"tr"}, "/opt/playwright-browsers"),
+                            ({"bnp"}, "/opt/camoufox-cache")):
             expected = "present" if users & selected else "absent"
             assert run("docker", "exec", browser, "sh", "-c",
                        'if [ -e "$1" ]; then echo present; else echo absent; fi', "probe", path) == expected

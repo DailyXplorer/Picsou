@@ -337,7 +337,7 @@ interface SyncAllModalProps {
 
 /**
  * Every provider connection with its status, synced in place from one dialog. A row that needs its
- * own form (Finary, an expired session, Revolut without remembered credentials) opens its Sync
+ * own form (Finary, an expired session, Revolut on a server) opens its Sync
  * tab instead, and a row spins while its server-side job is queued or running.
  */
 export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAllModalProps) {
@@ -710,11 +710,11 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
         syncLouveMutation.mutate(undefined, rowCallbacks(formatGeneric))
         break
       case 'revolut':
-        // Remembered credentials: a blank body makes the backend fall back to them. The spinner
-        // stays on until the discover → confirm effect below finishes or fails.
+        // Reads the session the member opened on this device. The spinner stays on until the
+        // discover → confirm effect below finishes or fails.
         clearRowError()
         prevRevolutRunningRef.current = undefined
-        startRevolutMutation.mutate({}, {
+        startRevolutMutation.mutate(undefined, {
           onSuccess: () => {
             // The hook caches the start response before this callback. Arm the transition
             // explicitly so a discovery that already finished is handled on the next effect.
@@ -752,10 +752,8 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
     t,
   ])
 
-  // Revolut discovery job finished: surface its error, or confirm everything
-  // it found. Keep `remember` true only when credentials are already remembered (server mode),
-  // so a desktop WebView session stays `remember_credentials = FALSE` just like RevolutTab's
-  // quick sync. voluntary=false keeps accounts the user deleted from coming back.
+  // Revolut discovery job finished: surface its error, or confirm everything it found.
+  // voluntary=false keeps accounts the user deleted from coming back.
   useEffect(() => {
     const running = revolutProgress.data?.running
     if (revolutPolling && prevRevolutRunningRef.current === true && running === false) {
@@ -775,7 +773,6 @@ export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAll
         confirmRevolutMutation.mutate(
           {
             selectedExternalIds: data.discovered.map(d => d.externalId),
-            remember: revolutStatus?.remembered === true,
             voluntary: false,
           },
           {

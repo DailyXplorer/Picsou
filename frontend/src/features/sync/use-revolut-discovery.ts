@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
+import { remoteViewport } from '@/components/sync/remote-browser-viewport'
 import { revolutApi } from '@/features/sync/api'
 import { useStartRevolutSync, useSyncProgress } from '@/features/sync/hooks'
 import { syncKeys } from '@/features/sync/keys'
@@ -16,7 +17,7 @@ interface RevolutDiscoveryOptions {
   /** Runs when a new discovery is requested, before the job starts. */
   onStart: () => void
   /** Runs when a discovery finishes without error; `data` is the final progress snapshot. */
-  onFinished: (data: SyncProgress, remember: boolean) => void
+  onFinished: (data: SyncProgress) => void
 }
 
 /**
@@ -36,27 +37,25 @@ export function useRevolutDiscovery({ onStart, onFinished }: RevolutDiscoveryOpt
 
   // The POST writes its own progress into the cache before enabling polling. A reused
   // session can already be finished in that response. Ignore results from other views.
-  // Keep the choice made at launch across status refetches and the account picker.
-  const pending = useRef<{ remember: boolean } | null>(null)
+  const pending = useRef(false)
   useEffect(() => {
     const data = progress.data
     if (!isSyncing || !pending.current || data?.running !== false) return
-    const { remember } = pending.current
-    pending.current = null
+    pending.current = false
     setIsSyncing(false)
     if (data.error) {
       setErrorMsg(revolutErrorLabel(t, data), data.errorCode ?? null)
     } else {
-      onFinished(data, remember)
+      onFinished(data)
     }
   }, [progress.data, isSyncing, onFinished, setErrorMsg, t])
 
-  function startDiscovery({ remember, ...body }: { remember: boolean; phoneNumber?: string; passcode?: string }) {
+  function startDiscovery() {
     setErrorMsg(null)
     onStart()
-    startSync.mutate(body, {
+    startSync.mutate(undefined, {
       onSuccess: () => {
-        pending.current = { remember }
+        pending.current = true
         setIsSyncing(true)
       },
       onError: (err: unknown) => setErrorMsg(formatApiError(err, t), extractTypedErrorCode(err)),
@@ -68,7 +67,7 @@ export function useRevolutDiscovery({ onStart, onFinished }: RevolutDiscoveryOpt
     setErrorMsg(null)
     onStart()
     queryClient.removeQueries({ queryKey: ['sync', 'revolut', 'progress'] })
-    pending.current = { remember: false }
+    pending.current = true
     setIsSyncing(true)
   }
 
@@ -127,6 +126,8 @@ export function useRevolutWebview({ onStart, onSyncing, onError }: RevolutWebvie
   const queryClient = useQueryClient()
   const [webviewState, setWebviewState] = useState<RevolutWebviewState>('IDLE')
   const [processId, setProcessId] = useState<string | null>(null)
+  // True when the login runs in the sidecar's browser, which the tab shows over a WebSocket.
+  const [remoteView, setRemoteView] = useState(false)
   const startingRef = useRef(false)
 
   useEffect(() => {
@@ -192,7 +193,7 @@ export function useRevolutWebview({ onStart, onSyncing, onError }: RevolutWebvie
     onStart?.()
     setWebviewState('STARTING')
     try {
-      const result = await revolutApi.startWebview(rememberSession)
+      const result = await revolutApi.startWebview(remoteViewport(), rememberSession)
       if (!result.processId) {
         setWebviewState('IDLE')
         void queryClient.invalidateQueries({ queryKey: syncKeys.revolut() })
@@ -200,6 +201,7 @@ export function useRevolutWebview({ onStart, onSyncing, onError }: RevolutWebvie
         return
       }
       setProcessId(result.processId)
+      setRemoteView(result.remoteView === true)
       setWebviewState('WAITING')
     } catch (err) {
       setWebviewState('IDLE')
@@ -225,6 +227,8 @@ export function useRevolutWebview({ onStart, onSyncing, onError }: RevolutWebvie
     webviewState,
     webviewInProgress: webviewState === 'WAITING' || webviewState === 'FETCHING',
     webviewStarting: webviewState === 'STARTING',
+    webviewProcessId: processId,
+    webviewRemoteView: remoteView,
     startWebview,
     cancelWebview,
   }

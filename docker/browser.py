@@ -49,7 +49,7 @@ def routes() -> dict[str, Adapter]:
             key, url = line.split("=", 1)
             bank = key.removesuffix("_AUTH_URL").lower().replace("_", "-")
             base = "chromium" if file == "browser.env" else "camoufox"
-            if bank == "amex":
+            if bank in ("amex", "revolut"):
                 base = "python"  # Firefox with a private VNC socket, no driver.
             bundled[key] = url
             adapters[bank] = Adapter(bank, int(url.removeprefix("http://browser:")), base)
@@ -60,14 +60,13 @@ def routes() -> dict[str, Adapter]:
 
 @contextmanager
 def display(adapter: Adapter):
-    # AMEX allocates displays 20..199 per attempt. Other Firefox workers
-    # own a separate X server for their entire lifetime.
+    # AMEX and Revolut allocate displays 20..199 per attempt. Camoufox
+    # workers own a separate X server for their entire lifetime.
     number = 200 + adapter.port - 8000
     os.environ.update(DISPLAY=f":{number}", XDG_CACHE_HOME="/opt/camoufox-cache")
-    geometry = "1280x1024x24" if adapter.bank == "revolut" else "1366x768x24"
     env = {k: os.environ[k] for k in ("PATH", "HOME", "DISPLAY", "TMPDIR")}
     server = subprocess.Popen(
-        ["Xvfb", env["DISPLAY"], "-screen", "0", geometry, "-nolisten", "tcp"], env=env,
+        ["Xvfb", env["DISPLAY"], "-screen", "0", "1366x768x24", "-nolisten", "tcp"], env=env,
     )
     try:
         for _ in range(50):

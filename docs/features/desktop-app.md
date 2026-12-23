@@ -1,6 +1,6 @@
 # Feature: Desktop app
 
-> Last updated: 2026-12-22
+> Last updated: 2026-12-23
 
 ## Opening the unsigned desktop app (macOS Gatekeeper & Windows SmartScreen)
 
@@ -247,7 +247,8 @@ The [sync history](bank-sync.md#sync-history) uses the local database. The BNP b
 
 ### macOS (#591, Apple Silicon, ad-hoc signed)
 
-- CI job `desktop-macos` builds `Picsou.app` and a `.dmg` on `macos-latest` (Apple Silicon) with
+- CI job `desktop-macos` runs every night on `main`, on `release/**` branches and on a pull request
+  that changes the desktop app. It builds `Picsou.app` and a `.dmg` on `macos-latest` (Apple Silicon) with
   embedded SQLite and python-build-standalone (`fetch_runtime.py --target macos`), and uploads the
   `.dmg` as the `picsou-macos-dmg` artifact. The job starts the app with `open`, then runs the
   smoke checks: ready, a sidecar on demand, Chromium prefetched, loopback only, nothing left
