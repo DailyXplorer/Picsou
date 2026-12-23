@@ -6,8 +6,9 @@ use http::StatusCode;
 use serde::Serialize;
 
 use crate::ledger::sidecar::{SidecarErrorCode, SourceSyncResult};
+use crate::sync::continuity::{self, Change, Target};
 use crate::sync::member_sync::Source;
-use crate::{AppState, auth::Auth, db, error::AppResult};
+use crate::{AppState, auth::Auth, db, db::AsDbHandle, error::AppResult};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Stage {
@@ -76,6 +77,19 @@ pub(crate) async fn record(
     started: Option<DateTime<Utc>>,
     event: Event<'_>,
 ) {
+    record_at(state, member, source, 0, started, event).await;
+}
+
+/// For a provider that serves several banks: `slot` is the local id of the connection. The history
+/// itself never shows it.
+pub(crate) async fn record_at(
+    state: &AppState,
+    member: i64,
+    source: impl Into<Source>,
+    slot: i64,
+    started: Option<DateTime<Utc>>,
+    event: Event<'_>,
+) {
     // The same typed registry drives scheduling and diagnostics. Retries
     // belong to the original connection and must not invent another bank.
     let source = match source.into() {
@@ -85,42 +99,49 @@ pub(crate) async fn record(
     .id();
     // Separate transaction after the authoritative write. A full history
     // table or a failed cleanup must never roll back a renewed grant.
-    if append(state, member, source, started, event).await.is_err() {
+    let target = Target {
+        member,
+        source,
+        slot,
+    };
+    if append(state, target, started, event).await.is_err() {
         tracing::warn!("Could not store sync diagnostic for {source}");
     }
 }
 
 async fn append(
     state: &AppState,
-    member: i64,
-    source: &'static str,
+    target: Target,
     started: Option<DateTime<Utc>>,
     event: Event<'_>,
 ) -> sqlx::Result<()> {
     let at = state.clock.now();
-    let (kind, stage, code) = match event {
-        Event::SignedIn => ("signedIn", None, None),
-        Event::Renewed => ("renewed", None, None),
-        Event::Synced => ("synced", None, None),
+    let Target { member, source, .. } = target;
+    let (kind, stage, code, change) = match event {
+        Event::SignedIn => ("signedIn", None, None, Change::SignedIn),
+        Event::Renewed => ("renewed", None, None, Change::Renewed),
+        Event::Synced => ("synced", None, None, Change::Synced),
         Event::Failed(step, raw) => {
             let code = raw.and_then(safe_code);
+            let refused =
+                code.filter(|code| SourceSyncResult::requires_sign_in(source, Some(code), None));
             let stage = match (step, code) {
-                (Stage::Read, _) if SourceSyncResult::requires_sign_in(source, code, None) => {
-                    Stage::Session
-                }
+                (Stage::Read, _) if refused.is_some() => Stage::Session,
                 (Stage::Read, Some("PORTFOLIO_INCOMPLETE")) => Stage::Collection,
                 _ => step,
             };
-            ("failed", Some(stage.name()), code)
+            let change = refused.map_or(Change::Failed, Change::Refused);
+            ("failed", Some(stage.name()), code, change)
         }
     };
     let mut tx = state.db.begin().await?;
     // A Revolut login may reuse its storage row. Carry forward only a
     // witnessed sign-in. Never infer the start from the first scheduled read.
-    db::query(
+    let started: Option<DateTime<Utc>> = db::query_scalar(
         "INSERT INTO sync_history (member_id, source, occurred_at, started_at, kind, stage, code) \
          VALUES ($1, $2, $3, COALESCE($4, (SELECT started_at FROM sync_history \
-          WHERE member_id = $1 AND source = $2 ORDER BY id DESC LIMIT 1)), $5, $6, $7)",
+          WHERE member_id = $1 AND source = $2 ORDER BY id DESC LIMIT 1)), $5, $6, $7) \
+         RETURNING started_at",
     )
     .bind(member)
     .bind(source)
@@ -133,8 +154,10 @@ async fn append(
     .bind(kind)
     .bind(stage)
     .bind(code)
-    .execute(&mut tx)
+    .fetch_one(&mut tx)
     .await?;
+    let today = state.clock.today();
+    continuity::observe(&mut tx.as_handle(), target, change, started, at, today).await?;
     // Use insertion order even if the device clock changes or two events
     // share the same timestamp.
     db::query(
@@ -183,5 +206,6 @@ pub(crate) async fn clear(State(state): State<AppState>, auth: Auth) -> AppResul
         .bind(auth.member_id)
         .execute(&state.db)
         .await?;
+    continuity::erase(&state, auth.member_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

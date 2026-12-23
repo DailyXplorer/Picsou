@@ -433,6 +433,21 @@ export function formatSince(
   return t('common.onDate', { date: formatted.replace(/ /g, '\u00a0') })
 }
 
+/**
+ * The time between two instants in its two largest units: "12 j 4 h", "3 h 20 min". Null under a
+ * minute, or when the end precedes the start.
+ */
+export function formatSpan(from: string, to: string, locale = getLocale()): string | null {
+  const minutes = Math.floor((Date.parse(to) - Date.parse(from)) / 60_000)
+  if (!(minutes >= 1)) return null
+  const unit = (value: number, name: 'day' | 'hour' | 'minute') =>
+    getCachedNumberFormat(locale, `span-${name}`, { style: 'unit', unit: name, unitDisplay: 'short' }).format(value)
+  const days = Math.floor(minutes / 1440)
+  const hours = Math.floor(minutes / 60) % 24
+  return [days && unit(days, 'day'), hours && unit(hours, 'hour'), !days && minutes % 60 && unit(minutes % 60, 'minute')]
+    .filter(Boolean).join(' ')
+}
+
 export type FreshnessLevel = 'fresh' | 'recent' | 'stale' | 'old' | 'unknown'
 
 /** Upper bound of each level, in ms. See the two scales in `lib/constants.ts`. */

@@ -12,6 +12,7 @@ use crate::ledger::model::AccountType;
 use crate::ledger::sidecar::SyncStatus;
 use crate::ledger::snapshots::NewSnapshot;
 use crate::ledger::{accounts, holdings, providers, purchase_history, snapshots, valuation};
+use crate::sync::continuity;
 
 /// Max security profiles refreshed in one weekly pass (rate-limited unofficial sources).
 pub const SECURITY_PROFILE_BATCH: usize = 40;
@@ -62,8 +63,15 @@ pub async fn daily_bank_sync(state: &AppState) {
             return;
         }
     };
+    if let Err(e) = continuity::forget_old(state).await {
+        tracing::warn!("Old connection observations not deleted: {e}");
+    }
     for member_id in members {
         tracing::info!("Syncing member {member_id}");
+        // A connection removed since yesterday must not count as one the bank interrupted.
+        if let Err(e) = continuity::close_removed(state, member_id).await {
+            tracing::warn!("Removed connections of member {member_id} not closed: {e}");
+        }
         let run = AssertUnwindSafe(crate::sync::member_sync::resync_scheduled(state, member_id))
             .catch_unwind();
         match run.await {

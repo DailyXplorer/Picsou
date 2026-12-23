@@ -557,6 +557,39 @@ in the instance database. Clearing the history affects only the current member
 and leaves accounts, transactions and sign-ins in place. A later sync can add
 new events. Diagnostics do not cause any extra bank requests.
 
+#### How long a connection lasts
+
+Thirty events cover a few weeks at most, so [each connection is also summed
+up](../decisions/2026-12-23-connection-continuity.md) for 200 days
+(`backend-rs/src/sync/continuity.rs`). Choose a connector in **History** to see
+its table. Enable Banking has one table per bank.
+
+- A connection runs from a sign-in to the next one, or to its removal. Its
+  duration stops at the last successful sync: the bank may have ended the
+  session at any time between that sync and the refusal.
+- An interruption is a refusal that needs the member. An outage is not one, and
+  neither is a connection the member removed. A refusal followed by a good read
+  with the same session is taken back.
+- Picsou records when it runs (`app_run`, one beat every five minutes). A day it
+  was off counts as "off", never as a day the bank refused. A computer asleep
+  sends no beat either.
+- The cause comes from the error code alone. A session the bank revoked early and
+  one that reached its term give the same answer, so both read as refused by the bank.
+
+The integration tests replay 7, 31 and 90 days with simulated banks. They check
+what Picsou makes of an answer. They say nothing about how long a real bank keeps
+a session: only the table of a running instance does.
+
+| Access | Sources | Kept between syncs | Known end | Ends for good when |
+| --- | --- | --- | --- | --- |
+| Consent | Enable Banking | Provider session | Announced by the provider | The consent ends or is revoked |
+| Token or key | Wise, SimpleFIN, IBKR, crypto exchanges | The token as given | None announced | The member revokes it or it is refused |
+| Renewed session | BNP Paribas and Hello bank!, Caisse d'Épargne, Banque Populaire, Natixis, La Première Brique, American Express, La Banque Postale, Bricks, Yomoni, Louve Invest | The latest state the bank returned | None announced | The bank refuses the state |
+| Session with a saved login | American Express, BoursoBank, CIC, CMES, CORUM | Session, encrypted login | None announced | The bank asks for a second factor |
+| Browser profile | Revolut | The sidecar's profile | None announced | The bank refuses the profile; a scheduled sync never signs in |
+| Stored session | Trade Republic, DEGIRO, Fortuneo, Amundi, Bourse Direct, Sofidy | Session | None announced | The bank refuses the session |
+| Public address | Wallets | Nothing secret | None | Never |
+
 #### Registering a connector for background sync
 
 Use the [shared import path](../decisions/2026-12-14-scheduled-sidecars.md).

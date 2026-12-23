@@ -58,14 +58,24 @@ export function useSyncHistory() {
     gcTime: 0,
     refetchOnMount: 'always',
   })
+  const continuityKey = syncKeys.continuity()
+  // The events stand on their own: when this fails, the dialog only leaves the summary out.
+  const continuity = useQuery({
+    queryKey: continuityKey,
+    queryFn: bankSyncApi.continuity,
+    retry: false,
+    gcTime: 0,
+    refetchOnMount: 'always',
+  })
   const clear = useMutation({
     mutationFn: bankSyncApi.clearHistory,
     onSuccess: async () => {
-      await client.cancelQueries({ queryKey })
+      await Promise.all([client.cancelQueries({ queryKey }), client.cancelQueries({ queryKey: continuityKey })])
       client.setQueryData(queryKey, [])
+      client.setQueryData(continuityKey, [])
     },
   })
-  return { history, clear }
+  return { history, continuity, clear }
 }
 
 export function useManualSyncPlan(open: boolean) {

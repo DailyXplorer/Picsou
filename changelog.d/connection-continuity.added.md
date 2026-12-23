@@ -1,0 +1,1 @@
+- **See how long each bank connection lasts.** Choose a bank in the sync history: Picsou now shows how long the connection has held, when and why it was interrupted, and the days it was not running itself.

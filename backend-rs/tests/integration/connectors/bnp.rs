@@ -1057,6 +1057,30 @@ async fn a_month_of_renewals_keeps_one_passbook_until_the_bank_ends_access() {
             .all(|[done, renewal]| done["kind"] == "synced" && renewal["kind"] == "renewed")
     );
     assert_eq!(rows[29]["kind"], "synced");
+
+    // What the 30 events forgot: the whole month, from the sign-in to the first refusal.
+    let client = app.login_admin().await;
+    let banks = client.get("/api/sync/continuity").send().await.json();
+    let since = session_of(&app, BANK, owner).await.unwrap().created_at;
+    assert_eq!(banks.as_array().unwrap().len(), 1);
+    assert_eq!(banks[0]["source"], "bnp");
+    assert_eq!(banks[0]["observedDays"], 31);
+    assert_eq!(banks[0]["interruptions"], 1);
+    let life = &banks[0]["connections"][0];
+    assert_eq!(life["signedInAt"], json!(since));
+    // The stored session is dated by the database, the sync by the test clock.
+    // One more day went by without a request since the refusal.
+    let last_day = app.state.clock.now() - chrono::Days::new(1);
+    assert_eq!(life["interruptedAt"], json!(last_day));
+    assert_eq!(life["syncedAt"], json!(last_day - chrono::Days::new(1)));
+    assert_eq!(life["cause"], "bankRefused");
+    assert_eq!(life["code"], "SESSION_EXPIRED");
+    assert_eq!(life["longestStreak"], 18);
+    assert_eq!(
+        life["days"],
+        json!({"synced": 28, "refused": 1, "failed": 2, "idle": 0, "stopped": 0})
+    );
+    assert!(life.get("endedAt").is_none());
 }
 
 #[tokio::test]

@@ -174,3 +174,4 @@
 174	178	revolut webview session	SQL	V178__revolut_webview_session.sql	-960156776	t
 175	179	enable banking continuity	SQL	V179__enable_banking_continuity.sql	-1858137270	t
 176	180	sync history	SQL	V180__sync_history.sql	-1827705324	t
+177	181	sync connection	SQL	V181__sync_connection.sql	-303429641	t

@@ -406,6 +406,23 @@ async fn a_week_of_scheduled_reads_isolates_bnp_expiry_from_revolut() {
         bnp.reset().await;
         revolut.reset().await;
     }
+    let client = app.login_admin().await;
+    let banks = client.get("/api/sync/continuity").send().await.json();
+    let days = |source: &str| {
+        let banks = banks.as_array().unwrap();
+        let bank = banks.iter().find(|bank| bank["source"] == source).unwrap();
+        assert_eq!(bank["interruptions"], 1, "{source}");
+        bank["connections"][0]["days"].clone()
+    };
+    assert_eq!(
+        days("bnp"),
+        json!({"synced": 4, "refused": 1, "failed": 0, "idle": 0, "stopped": 0})
+    );
+    // The day of the sign-in, then a week with an outage and a refusal.
+    assert_eq!(
+        days("revolut"),
+        json!({"synced": 6, "refused": 1, "failed": 1, "idle": 0, "stopped": 0})
+    );
 }
 
 #[tokio::test]

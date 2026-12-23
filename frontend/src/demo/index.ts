@@ -1537,8 +1537,13 @@ let demoFailedConnectionShown = DEMO_EVERYTHING
 handlers.set(key('GET', '/sync/plan'), () =>
   [...BANK_CONNECTOR_IDS, 'ibkr', 'simplefin', 'wise', 'yomoni', 'louve', 'crypto-exchanges', 'wallets']
     .map(source => ({ source, signInCodes: ['SESSION_EXPIRED'] })))
-handlers.set(key('GET', '/sync/history'), () => [])
-handlers.set(key('DELETE', '/sync/history'), () => null)
+let demoHistoryShown = DEMO_EVERYTHING
+handlers.set(key('GET', '/sync/history'), () => demoHistoryShown ? everything.syncHistory : [])
+handlers.set(key('GET', '/sync/continuity'), () => demoHistoryShown ? everything.syncContinuity : [])
+handlers.set(key('DELETE', '/sync/history'), () => {
+  demoHistoryShown = false
+  return null
+})
 handlers.set(key('GET', '/sync/status'), () =>
   demoFailedConnectionShown ? [...mockRequisitions, { ...everything.failedRequisition }] : mockRequisitions)
 if (DEMO_EVERYTHING) {

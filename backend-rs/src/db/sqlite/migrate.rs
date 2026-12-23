@@ -67,6 +67,8 @@ const V26_ENABLE_BANKING_CONTINUITY: &str =
 
 const V27_SYNC_HISTORY: &str = include_str!("migrations/V27__sync_history.sql");
 
+const V28_SYNC_CONNECTION: &str = include_str!("migrations/V28__sync_connection.sql");
+
 /// Metadata table tracking applied SQLite schema migrations.
 pub const HISTORY_TABLE: &str = "picsou_sqlite_migrations";
 
@@ -319,6 +321,13 @@ pub fn migrations() -> Vec<SqliteMigration> {
             description: "sync history",
             sql: V27_SYNC_HISTORY,
             checksum: sha256_checksum(V27_SYNC_HISTORY),
+            mode: MigrationMode::Transactional,
+        },
+        SqliteMigration {
+            version: "28",
+            description: "sync connection",
+            sql: V28_SYNC_CONNECTION,
+            checksum: sha256_checksum(V28_SYNC_CONNECTION),
             mode: MigrationMode::Transactional,
         },
     ]

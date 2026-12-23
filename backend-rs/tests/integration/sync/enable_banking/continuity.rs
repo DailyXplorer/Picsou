@@ -161,6 +161,47 @@ async fn an_explicitly_revoked_session_never_reads_its_old_accounts() {
 }
 
 #[tokio::test]
+async fn each_bank_behind_the_provider_keeps_its_own_observation() {
+    let b = bank().await;
+    let healthy = linked(&b).await;
+    let institution = "Other::FR::personal";
+    let status = RequisitionStatus::Linked;
+    requisition(&b.app, b.member_id, "second", institution, status, None).await;
+    savings(&b, "first", "stable", "12").await;
+    session(
+        &b,
+        200,
+        json!({"status":"AUTHORIZED","accounts":["first"],
+        "access":{"valid_until":"2026-06-01T10:00:00+02:00"}}),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/sessions/second"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"status":"REVOKED","accounts":[]})),
+        )
+        .mount(&b.server)
+        .await;
+    resync_all_reporting(&b.app.state, b.member_id).await;
+
+    let banks = b.admin.get("/api/sync/continuity").send().await.json();
+
+    let banks = banks.as_array().unwrap();
+    assert_eq!(banks.len(), 2, "{banks:?}");
+    let refused = banks.iter().find(|bank| bank["interruptions"] == 1);
+    let refused = &refused.unwrap()["connections"][0];
+    assert_eq!(refused["cause"], "bankRefused");
+    let healthy_bank = banks.iter().find(|bank| bank["interruptions"] == 0);
+    let healthy_bank = healthy_bank.unwrap();
+    assert_eq!(healthy_bank["validUntil"], "2026-06-01T08:00:00Z");
+    assert_eq!(healthy_bank["connections"][0]["days"]["synced"], 1);
+    let requisitions = b.admin.get("/api/sync/status").send().await.json();
+    let named = requisitions.as_array().unwrap().iter();
+    let named = named.clone().find(|row| row["id"] == healthy).unwrap();
+    assert_eq!(healthy_bank["name"], named["institutionName"]);
+}
+
+#[tokio::test]
 async fn only_a_structured_session_error_ends_retries() {
     let b = bank().await;
     let id = linked(&b).await;

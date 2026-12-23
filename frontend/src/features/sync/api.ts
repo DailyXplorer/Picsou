@@ -89,10 +89,12 @@ const manualPlan = z.array(z.object({
   signInCodes: z.array(z.string()),
 })).min(1).refine(steps => new Set(steps.map(step => step.source)).size === steps.length)
 
+// Approved sync sources include connectors without an error-report form.
+const historySource = z.enum([...BANK_CONNECTOR_IDS, 'bricks', 'ibkr', 'simplefin', 'wise', 'yomoni', 'louve',
+  'crypto-exchanges', 'wallets', 'finary'] as const)
+
 const historyEntry = z.object({
-  // Approved sync sources include connectors without an error-report form.
-  source: z.enum([...BANK_CONNECTOR_IDS, 'bricks', 'ibkr', 'simplefin', 'wise', 'yomoni', 'louve',
-    'crypto-exchanges', 'wallets', 'finary'] as const),
+  source: historySource,
   at: z.string().datetime({ offset: true }),
   startedAt: z.string().datetime({ offset: true }).nullable(),
   kind: z.enum(['signedIn', 'renewed', 'synced', 'failed']),
@@ -104,11 +106,40 @@ const historyEntry = z.object({
 
 export type SyncHistoryEntry = z.infer<typeof historyEntry>
 
+const instant = z.string().datetime({ offset: true })
+
+const observedConnection = z.object({
+  firstSeenAt: instant,
+  /** Absent when the member signed in before Picsou kept track. */
+  signedInAt: instant.optional(),
+  syncedAt: instant.optional(),
+  /** When the bank's refusal was noticed, which can be long after it ended the session. */
+  interruptedAt: instant.optional(),
+  cause: z.enum(['localSession', 'bankRefused', 'actionRequired', 'unknown']).optional(),
+  endedAt: instant.optional(),
+  days: z.object({ synced: z.number(), stopped: z.number() }),
+})
+
+const observedBank = z.object({
+  source: historySource,
+  name: z.string().optional(),
+  validUntil: instant.optional(),
+  observedDays: z.number(),
+  interruptions: z.number(),
+  /** Newest first. */
+  connections: observedConnection.array(),
+})
+
+export type ObservedConnection = z.infer<typeof observedConnection>
+export type ObservedBank = z.infer<typeof observedBank>
+
 export const bankSyncApi = {
   plan: () => api.get<unknown>('/sync/plan', { skipGlobalErrorRedirect: true })
     .then(r => manualPlan.parse(r.data)),
   history: () => api.get<unknown>('/sync/history', { skipGlobalErrorRedirect: true })
     .then(r => historyEntry.array().parse(r.data)),
+  continuity: () => api.get<unknown>('/sync/continuity', { skipGlobalErrorRedirect: true })
+    .then(r => observedBank.array().parse(r.data)),
   clearHistory: () => api.delete('/sync/history', { skipGlobalErrorRedirect: true }),
 
   searchInstitutions: (query: string, country: string) =>

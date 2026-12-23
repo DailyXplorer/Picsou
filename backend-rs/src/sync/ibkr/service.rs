@@ -79,6 +79,14 @@ pub async fn connect(
     // Another login or query may cover other accounts or dates: ask each from its opening again.
     connection::clear_trades_fetched(&mut tx, member_id).await?;
     tx.commit().await?;
+    history::record(
+        state,
+        member_id,
+        Source::Ibkr,
+        None,
+        history::Event::SignedIn,
+    )
+    .await;
     tracing::info!("IBKR Flex credentials stored for member {member_id}");
     Ok(())
 }

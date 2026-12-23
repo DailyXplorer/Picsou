@@ -1,5 +1,6 @@
 //! Enable Banking, exchanges, wallets, IBKR, SimpleFIN, Wise, Louve, Finary sync (track T5).
 
+pub mod continuity;
 pub mod enable_banking;
 pub mod exchanges;
 pub mod finary;
@@ -22,7 +23,8 @@ pub fn register(routes: &mut Routes) {
     routes
         .get("/api/sync/plan", member_sync::manual_plan)
         .get("/api/sync/history", history::list)
-        .delete("/api/sync/history", history::clear);
+        .delete("/api/sync/history", history::clear)
+        .get("/api/sync/continuity", continuity::report);
     enable_banking::register(routes);
     exchanges::register(routes);
     wallets::register(routes);
