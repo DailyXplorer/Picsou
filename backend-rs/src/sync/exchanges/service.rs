@@ -25,6 +25,7 @@ use crate::ledger::sidecar::{SourceSyncResult, SyncStatus};
 use crate::ledger::sync_values::{java_is_blank, java_strip, java_trim};
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::ledger::{holdings, members};
+use crate::sync::member_sync::Source;
 
 /// 500 plaintext bytes of varchar hold 347 bytes once AES-GCM encrypted and Base64 encoded.
 const API_PASSPHRASE_MAX_BYTES: usize = 347;
@@ -196,6 +197,11 @@ pub async fn add_exchange(
         },
     )
     .await?;
+    if let Some(id) = existing {
+        // New keys: a sync still running with the old ones is no answer to a later request.
+        let flights = &state.sync.flights;
+        flights.release(Source::Exchanges.id(), member_id, id);
+    }
     respond(state, &account).await
 }
 
@@ -211,6 +217,15 @@ fn coded_sync_error(code: &'static str, detail: String) -> AppError {
 
 /// Syncs one of the member's sessions.
 pub async fn sync(state: &AppState, session_id: i64, member_id: i64) -> AppResult<Value> {
+    let app = state.clone();
+    let sync = async move { sync_session(&app, session_id, member_id).await };
+    let flights = &state.sync.flights;
+    flights
+        .join(Source::Exchanges, member_id, session_id, sync)
+        .await
+}
+
+async fn sync_session(state: &AppState, session_id: i64, member_id: i64) -> AppResult<Value> {
     let session = store::session_of_member(&state.db, session_id, member_id)
         .await?
         .ok_or_else(session_not_found)?;

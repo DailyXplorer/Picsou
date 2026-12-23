@@ -1265,12 +1265,28 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
             return result(SyncStatus::Failed, "Unexpected sync error");
         }
     };
+    // The accounts the member is choosing from come from the same browser profile.
+    let progress = &state.connectors.seams.revolut_progress;
+    if progress.status(member_id, state.clock.now()).running {
+        return result(SyncStatus::Queued, "Import already in progress");
+    }
+    let app = state.clone();
+    let sync = async move { resync_session(&app, member_id, session).await };
+    let flights = &state.sync.flights;
+    flights
+        .join(Connector::Revolut.into(), member_id, 0, sync)
+        .await
+}
+
+async fn resync_session(state: &AppState, member_id: i64, session: SessionRow) -> SourceSyncResult {
     let mut stage = Stage::Read;
     match unattended_sync(state, member_id, &session, &mut stage).await {
-        Ok(()) => {
+        Ok(true) => {
             history::record(state, member_id, Connector::Revolut, None, Event::Synced).await;
             result(SyncStatus::Synced, "")
         }
+        // The bank refused nothing: no failure to keep, and nobody to ask to sign in again.
+        Ok(false) => result(SyncStatus::Skipped, "Session changed during sync"),
         Err(JobError::Sync(error)) => {
             record_failure(state, member_id, stage, &error).await;
             tracing::warn!(
@@ -1296,12 +1312,13 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
     }
 }
 
+/// False when a disconnection or a newer sign-in replaced the session meanwhile: nothing is written.
 async fn unattended_sync(
     state: &AppState,
     member_id: i64,
     session: &SessionRow,
     stage: &mut Stage,
-) -> Result<(), JobError> {
+) -> Result<bool, JobError> {
     let access = if webview_supported(state) {
         Access::Desktop(session)
     } else {
@@ -1333,10 +1350,7 @@ async fn unattended_sync(
     .execute(&mut tx)
     .await?;
     if updated.rows_affected() != 1 {
-        return Err(JobError::Sync(SyncError::with_code(
-            "SESSION_EXPIRED",
-            "SESSION_EXPIRED",
-        )));
+        return Ok(false);
     }
     let all: Vec<&RevolutAccountData> = harvested.iter().collect();
     persist_selected(
@@ -1357,7 +1371,7 @@ async fn unattended_sync(
         state.clock.now(),
     )
     .await;
-    Ok(())
+    Ok(true)
 }
 
 fn result(status: SyncStatus, message: &str) -> SourceSyncResult {

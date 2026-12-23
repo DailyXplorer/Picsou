@@ -534,6 +534,20 @@ Wise, IBKR and SimpleFIN share a stored-connection check. An explicit
 `REAUTH_REQUIRED` status stops scheduled retries. A temporary error leaves the
 next attempt eligible. A failed status lookup offers to check again.
 
+#### One sync at a time per connection
+
+A click, the daily job and an MCP call can meet. For a sidecar bank, the queued or
+running job in its session row covers them all. For the others, the second request
+[joins the running sync](../decisions/2026-12-23-one-sync-per-connection.md) and gets
+its answer (`backend-rs/src/sync/flight.rs`). The key is the source and the member, plus
+the consent for Enable Banking and the platform for crypto exchanges, so one bank never
+waits for another. A new connector read directly wraps its import in `flights.join`.
+
+- A new sign-in releases the key: a sync asked afterwards uses the new access.
+- Revolut's daily read answers "queued" while the member is choosing accounts, because
+  both use one browser profile. A read whose session was replaced or removed meanwhile
+  writes nothing and counts as skipped, not as a refusal by the bank.
+
 #### Sync history
 
 Open **Sync** and select **History**. **All** shows the newest 30 observations

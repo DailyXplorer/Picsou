@@ -130,7 +130,7 @@ pub(super) async fn sync(state: &AppState, member_id: i64) -> AppResult<Vec<Valu
                 code: None,
             })
         })?;
-    Ok(sync_with_connection(state, &connection, member_id).await?)
+    Ok(sync_with_connection(state, connection, member_id).await?)
 }
 
 /// Scheduler and Sync All entry point: reports failures instead of returning them.
@@ -139,7 +139,7 @@ pub(super) async fn resync_reporting(state: &AppState, member_id: i64) -> Source
         Source::Wise,
         store::find_by_member(&state.db, member_id).await,
         |stored| &stored.status,
-        |stored| async move { sync_with_connection(state, &stored, member_id).await },
+        |stored| sync_with_connection(state, stored, member_id),
         |e| e.code,
     )
     .await
@@ -149,11 +149,16 @@ pub(super) async fn resync_reporting(state: &AppState, member_id: i64) -> Source
 /// rolled-back import; anything but a SyncException becomes the generic retry message.
 async fn sync_with_connection(
     state: &AppState,
-    connection: &WiseConnection,
+    connection: WiseConnection,
     member_id: i64,
 ) -> Result<Vec<Value>, SyncFailure> {
-    let result = run_import(state, connection, member_id).await;
-    history::imported(state, member_id, Source::Wise, result, |e| e.code).await
+    let app = state.clone();
+    let import = async move {
+        let result = run_import(&app, &connection, member_id).await;
+        history::imported(&app, member_id, Source::Wise, result, |e| e.code).await
+    };
+    let flights = &state.sync.flights;
+    flights.join(Source::Wise, member_id, 0, import).await
 }
 
 async fn run_import(

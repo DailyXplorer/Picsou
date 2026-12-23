@@ -137,7 +137,7 @@ pub async fn sync(state: &AppState, member_id: i64) -> AppResult<Vec<Value>> {
     let connection = connection::find_by_member(&state.db, member_id)
         .await?
         .ok_or_else(|| sync_error(NOT_CONNECTED))?;
-    sync_with_connection(state, &connection, member_id).await
+    sync_with_connection(state, connection, member_id).await
 }
 
 /// The daily and member-wide sync: SKIPPED_NOT_CONNECTED without a connection, and every
@@ -147,7 +147,7 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
         Source::Ibkr,
         connection::find_by_member(&state.db, member_id).await,
         |stored| &stored.status,
-        |stored| async move { sync_with_connection(state, &stored, member_id).await },
+        |stored| sync_with_connection(state, stored, member_id),
         |e| sync_error_message(e).and_then(|(code, _)| code),
     )
     .await
@@ -157,14 +157,19 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
 /// The caller still receives the sync error if the connection changed or the status write failed.
 async fn sync_with_connection(
     state: &AppState,
-    connection: &IbkrConnection,
+    connection: IbkrConnection,
     member_id: i64,
 ) -> AppResult<Vec<Value>> {
-    let result = run_import(state, connection, member_id).await;
-    history::imported(state, member_id, Source::Ibkr, result, |e| {
-        sync_error_message(e).and_then(|(code, _)| code)
-    })
-    .await
+    let app = state.clone();
+    let import = async move {
+        let result = run_import(&app, &connection, member_id).await;
+        history::imported(&app, member_id, Source::Ibkr, result, |e| {
+            sync_error_message(e).and_then(|(code, _)| code)
+        })
+        .await
+    };
+    let flights = &state.sync.flights;
+    flights.join(Source::Ibkr, member_id, 0, import).await
 }
 
 async fn run_import(

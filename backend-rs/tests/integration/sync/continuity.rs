@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use picsou::ledger::sidecar::SyncStatus;
 use picsou::sync::{continuity, wise};
 use picsou::testing::{Client, TestApp};
 use serde_json::{Value, json};
@@ -66,6 +67,29 @@ impl Wise {
         let client = self.client().await;
         client.get("/api/sync/continuity").send().await.json()
     }
+}
+
+#[tokio::test]
+async fn a_click_during_the_daily_sync_asks_the_bank_once() {
+    let wise = Wise::connected().await;
+    wise.app.clock.advance(DAY);
+    let client = wise.client().await;
+    wise.server.reset().await;
+    let slow = ResponseTemplate::new(200).set_body_json(json!([]));
+    Mock::given(method("GET"))
+        .respond_with(slow.set_delay(Duration::from_secs(1)))
+        .expect(1)
+        .mount(&wise.server)
+        .await;
+
+    let (daily, click) = tokio::join!(
+        wise::resync_reporting(&wise.app.state, wise.member),
+        client.post("/api/wise/sync").send()
+    );
+
+    assert_eq!(daily.status, SyncStatus::Synced);
+    assert_eq!(click.status, 200, "{}", click.text());
+    wise.server.verify().await;
 }
 
 #[tokio::test]

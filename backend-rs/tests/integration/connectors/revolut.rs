@@ -918,9 +918,42 @@ async fn resync_reporting_sends_allow_login_false_and_skips_without_remembered_c
         client.delete("/api/revolut/session").send().await
     });
     assert_eq!(forgotten.status, 204);
-    assert_ne!(read.status, SyncStatus::Synced);
+    assert_eq!(read.status, SyncStatus::Skipped);
     assert_eq!(count(&app, "SELECT count(*) FROM revolut_session").await, 0);
     assert_eq!(count(&app, "SELECT count(*) FROM account").await, 1);
+}
+
+/// Both read through the same browser profile: the bank would see it opened twice.
+#[tokio::test]
+async fn the_daily_sync_leaves_the_browser_to_a_member_choosing_accounts() {
+    let sidecar = MockServer::start().await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, member_id) = admin(&app).await;
+    remember_login(&app, &client, &sidecar).await;
+    let asked = std::sync::Arc::new(tokio::sync::Notify::new());
+    Mock::given(method("POST"))
+        .and(path("/sync"))
+        .respond_with(super::support::DelayedNotify {
+            in_flight: asked.clone(),
+            delay: std::time::Duration::from_secs(1),
+            body: json!({ "accounts": wallet()["accounts"] }),
+        })
+        .expect(1)
+        .mount(&sidecar)
+        .await;
+    let accepted = client
+        .post("/api/revolut/sync")
+        .json(&json!({"phoneNumber":PHONE,"passcode":PASSCODE}))
+        .send()
+        .await;
+    assert_eq!(accepted.status, 202, "{}", accepted.text());
+    asked.notified().await;
+
+    let daily = revolut::resync_reporting(&app.state, member_id).await;
+
+    assert_eq!(daily.status, SyncStatus::Queued);
+    settle(&app).await;
+    sidecar.verify().await;
 }
 
 #[tokio::test]

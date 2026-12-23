@@ -332,7 +332,24 @@ pub async fn retry_sync(
     id: i64,
     member_id: i64,
 ) -> Result<Vec<serde_json::Value>, EbError> {
-    connector::with_member_scope(member_id, retry_sync_inner(state, id, member_id)).await
+    let app = state.clone();
+    let retry = async move { retry_sync_inner(&app, id, member_id).await };
+    one_at_a_time(state, id, member_id, retry).await
+}
+
+/// A retry, a refresh and the daily sync of one consent never read the bank together: the provider
+/// counts each read against a small daily quota.
+async fn one_at_a_time(
+    state: &AppState,
+    id: i64,
+    member_id: i64,
+    sync: impl Future<Output = Result<Vec<serde_json::Value>, EbError>> + Send + 'static,
+) -> Result<Vec<serde_json::Value>, EbError> {
+    let scoped = connector::with_member_scope(member_id, sync);
+    let flights = &state.sync.flights;
+    flights
+        .join(Source::EnableBanking, member_id, id, scoped)
+        .await
 }
 
 async fn retry_sync_inner(
@@ -565,24 +582,8 @@ pub async fn resync_all_reporting(state: &AppState, member_id: i64) -> SourceSyn
         );
     }
     let mut had_failure = false;
-    for mut req in linked {
-        if let Err(e) = resync_one(state, &mut req).await {
-            if e.is_expired() {
-                had_failure = true;
-                continue;
-            }
-            req.status = RequisitionStatus::Failed;
-            req.error_code = None;
-            if let Err(save) = requisitions::save(&state.db, &req, state.clock.now()).await {
-                tracing::warn!("Could not mark requisition #{} failed: {save}", req.id);
-            }
-            tracing::warn!(
-                "Auto-resync failed for {}: {}",
-                req.institution_name.as_deref().unwrap_or("null"),
-                e.message()
-            );
-            had_failure = true;
-        }
+    for req in linked {
+        had_failure |= resync_one(state, req).await.is_err();
     }
     if had_failure {
         return result(SOURCE, SyncStatus::Failed, "One or more syncs failed");
@@ -590,12 +591,36 @@ pub async fn resync_all_reporting(state: &AppState, member_id: i64) -> SourceSyn
     result(SOURCE, SyncStatus::Synced, "")
 }
 
-async fn resync_one(state: &AppState, req: &mut Requisition) -> Result<(), EbError> {
-    let member_id = req.member_id;
-    connector::with_member_scope(member_id, resync_one_inner(state, req)).await
+async fn resync_one(
+    state: &AppState,
+    mut req: Requisition,
+) -> Result<Vec<serde_json::Value>, EbError> {
+    let (app, id, member_id) = (state.clone(), req.id, req.member_id);
+    let resync = async move {
+        let result = resync_one_inner(&app, &mut req).await;
+        if let Err(e) = &result
+            && !e.is_expired()
+        {
+            req.status = RequisitionStatus::Failed;
+            req.error_code = None;
+            if let Err(save) = requisitions::save(&app.db, &req, app.clock.now()).await {
+                tracing::warn!("Could not mark requisition #{} failed: {save}", req.id);
+            }
+            tracing::warn!(
+                "Auto-resync failed for {}: {}",
+                req.institution_name.as_deref().unwrap_or("null"),
+                e.message()
+            );
+        }
+        result
+    };
+    one_at_a_time(state, id, member_id, resync).await
 }
 
-async fn resync_one_inner(state: &AppState, req: &mut Requisition) -> Result<(), EbError> {
+async fn resync_one_inner(
+    state: &AppState,
+    req: &mut Requisition,
+) -> Result<Vec<serde_json::Value>, EbError> {
     ensure_logo_url(state, req).await;
     let data = match read_consent(state, req).await? {
         FetchedBalances::Accounts(data, _) if !data.is_empty() => data,
@@ -606,12 +631,12 @@ async fn resync_one_inner(state: &AppState, req: &mut Requisition) -> Result<(),
             mark_retryable_if_empty(req, &[], "resync");
             requisitions::save(&mut tx, req, state.clock.now()).await?;
             tx.commit().await?;
-            return Ok(());
+            return Ok(Vec::new());
         }
     };
     let asked = ask_first(state, &data, req.member_id, &req.requisition_id).await?;
     let mut tx = state.db.begin().await?;
-    upsert_all(state, &mut tx.as_handle(), &data, req, asked).await?;
+    let responses = upsert_all(state, &mut tx.as_handle(), &data, req, asked).await?;
     let now = state.clock.now();
     req.error_code = None;
     req.last_synced_at = Some(now);
@@ -624,7 +649,7 @@ async fn resync_one_inner(state: &AppState, req: &mut Requisition) -> Result<(),
         req.institution_name.as_deref().unwrap_or("null"),
         data.len()
     );
-    Ok(())
+    Ok(responses)
 }
 
 fn result(source: &str, status: SyncStatus, message: &str) -> SourceSyncResult {
@@ -709,7 +734,7 @@ async fn resync_latest(
     member_id: i64,
     institution_id: &str,
 ) -> Result<Vec<serde_json::Value>, EbError> {
-    let mut req = requisitions::find_by_status_member_and_institution(
+    let req = requisitions::find_by_status_member_and_institution(
         &state.db,
         RequisitionStatus::Linked,
         member_id,
@@ -719,6 +744,16 @@ async fn resync_latest(
     .into_iter()
     .next()
     .ok_or_else(|| EbError::sync("No linked session found to refresh."))?;
+    let (app, id) = (state.clone(), req.id);
+    let refresh = async move { refresh_consent(&app, req).await };
+    one_at_a_time(state, id, member_id, refresh).await
+}
+
+async fn refresh_consent(
+    state: &AppState,
+    mut req: Requisition,
+) -> Result<Vec<serde_json::Value>, EbError> {
+    let member_id = req.member_id;
     ensure_logo_url(state, &mut req).await;
     let data = match read_consent(state, &mut req).await? {
         FetchedBalances::Accounts(data, _) if !data.is_empty() => data,

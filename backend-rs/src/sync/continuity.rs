@@ -140,6 +140,7 @@ pub(super) async fn observe(
 
 /// A sign-in the history leaves out, because it cannot say which of the provider's banks it is.
 pub(crate) async fn signed_in(state: &AppState, member: i64, source: Source, slot: i64) {
+    state.sync.flights.release(source.id(), member, slot);
     let at = state.clock.now();
     let target = Target {
         member,

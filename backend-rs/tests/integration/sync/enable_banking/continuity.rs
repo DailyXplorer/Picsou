@@ -68,6 +68,37 @@ async fn read(b: &Bank, id: i64, uids: &[&str]) -> Value {
     r.json()
 }
 
+/// The provider counts each read against a small daily quota.
+#[tokio::test]
+async fn a_retry_during_the_daily_sync_reads_the_bank_once() {
+    let b = bank().await;
+    let id = linked(&b).await;
+    savings(&b, "first", "stable", "12").await;
+    let consent = json!({"status":"AUTHORIZED","accounts":["first"],
+        "access":{"valid_until":"2026-06-01T10:00:00+02:00"}});
+    Mock::given(method("GET"))
+        .and(path("/sessions/passbooks"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(consent)
+                .set_delay(std::time::Duration::from_secs(1)),
+        )
+        .expect(1)
+        .mount(&b.server)
+        .await;
+
+    let retry = format!("/api/sync/{id}/retry");
+    let (daily, retry) = tokio::join!(
+        resync_all_reporting(&b.app.state, b.member_id),
+        b.admin.post(&retry).send()
+    );
+
+    assert_eq!(daily.status, SyncStatus::Synced);
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text());
+    assert_eq!(retry.json().as_array().unwrap().len(), 1);
+    b.server.verify().await;
+}
+
 #[tokio::test]
 async fn a_new_uid_preserves_a_passbook_without_an_iban_and_its_history() {
     let b = bank().await;

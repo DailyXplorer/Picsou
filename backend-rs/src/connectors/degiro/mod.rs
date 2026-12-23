@@ -475,6 +475,7 @@ async fn commit_portfolio(
     Ok(Some(account))
 }
 
+#[derive(Clone)]
 enum Refresh {
     Imported(Box<Account>),
     Expired,
@@ -482,6 +483,19 @@ enum Refresh {
 }
 
 async fn refresh(state: &AppState, member_id: i64, stored: DegiroSession) -> AppResult<Refresh> {
+    let app = state.clone();
+    let sync = async move { read_and_import(&app, member_id, stored).await };
+    let flights = &state.sync.flights;
+    flights
+        .join(Connector::Degiro.into(), member_id, 0, sync)
+        .await
+}
+
+async fn read_and_import(
+    state: &AppState,
+    member_id: i64,
+    stored: DegiroSession,
+) -> AppResult<Refresh> {
     let encrypted = &stored.session_blob;
     let plain = state.crypto.decrypt(encrypted)?;
     match fetch_portfolio(state, &plain).await {

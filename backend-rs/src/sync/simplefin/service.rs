@@ -158,7 +158,7 @@ pub async fn sync(state: &AppState, member_id: i64) -> AppResult<Vec<serde_json:
             SyncError::new("No SimpleFIN connection. Connect with a setup token first.").into(),
         );
     };
-    Ok(sync_with_connection(state, &stored, member_id).await?)
+    Ok(sync_with_connection(state, stored, member_id).await?)
 }
 
 /// The scheduler and Sync All entry point: reports failures instead of returning them.
@@ -167,7 +167,7 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
         Source::SimpleFin,
         connection::find_by_member(&state.db, member_id).await,
         |stored| &stored.status,
-        |stored| async move { sync_with_connection(state, &stored, member_id).await },
+        |stored| sync_with_connection(state, stored, member_id),
         |e| e.code,
     )
     .await
@@ -177,11 +177,16 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
 /// marked ERROR on its own, so the failure stays visible.
 async fn sync_with_connection(
     state: &AppState,
-    stored: &Connection,
+    stored: Connection,
     member_id: i64,
 ) -> Result<Vec<serde_json::Value>, SyncError> {
-    let result = run_import(state, stored, member_id).await;
-    history::imported(state, member_id, Source::SimpleFin, result, |e| e.code).await
+    let app = state.clone();
+    let import = async move {
+        let result = run_import(&app, &stored, member_id).await;
+        history::imported(&app, member_id, Source::SimpleFin, result, |e| e.code).await
+    };
+    let flights = &state.sync.flights;
+    flights.join(Source::SimpleFin, member_id, 0, import).await
 }
 
 async fn run_import(

@@ -97,6 +97,9 @@ pub(crate) async fn record_at(
         source => source,
     }
     .id();
+    if matches!(event, Event::SignedIn) {
+        state.sync.flights.release(source, member, slot);
+    }
     // Separate transaction after the authoritative write. A full history
     // table or a failed cleanup must never roll back a renewed grant.
     let target = Target {

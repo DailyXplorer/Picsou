@@ -35,7 +35,7 @@ pub struct StartResponse {
 
 /// The panel's view: never a token. connected is true once a token set is stored.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionStatusResponse {
     pub connected: bool,
@@ -260,6 +260,14 @@ pub async fn sync(state: &AppState, member_id: i64) -> LouveResult<ConnectionSta
         connection_id: row.id,
         generation: row.grant_generation,
     };
+    let app = state.clone();
+    let sync = async move { sync_grant(&app, run).await };
+    let flights = &state.sync.flights;
+    flights.join(Source::Louve, member_id, 0, sync).await
+}
+
+async fn sync_grant(state: &AppState, run: Run) -> LouveResult<ConnectionStatusResponse> {
+    let member_id = run.member_id;
     let result = run_sync(state, run).await;
     // A superseded or busy grant did not run an import for this connection.
     let result = if matches!(

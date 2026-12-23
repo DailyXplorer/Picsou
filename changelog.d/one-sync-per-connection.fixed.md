@@ -1,0 +1,1 @@
+- **One sync at a time for each bank.** Syncing by hand while the daily sync runs no longer asks the bank twice. This could make Yomoni or another bank refuse its own session.

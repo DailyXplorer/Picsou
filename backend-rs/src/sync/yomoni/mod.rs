@@ -302,7 +302,7 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
 }
 
 async fn resync(state: &AppState, member_id: i64) -> AppResult<usize> {
-    let mut current = load_session(&state.db, member_id)
+    let current = load_session(&state.db, member_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Yomoni connection not found.".into()))?;
     if current.status == STATUS_REAUTH_REQUIRED {
@@ -312,6 +312,17 @@ async fn resync(state: &AppState, member_id: i64) -> AppResult<usize> {
             "Yomoni refused the stored session. Sign in again.",
         ));
     }
+    let app = state.clone();
+    let sync = async move { resync_session(&app, member_id, current).await };
+    let flights = &state.sync.flights;
+    flights.join(Source::Yomoni, member_id, 0, sync).await
+}
+
+async fn resync_session(
+    state: &AppState,
+    member_id: i64,
+    mut current: Session,
+) -> AppResult<usize> {
     let result = refresh_and_import(state, member_id, &mut current).await;
     if let Err(err) = &result {
         let status = if matches!(err, AppError::Coded { code, .. } if code == CODE_REAUTH_REQUIRED)

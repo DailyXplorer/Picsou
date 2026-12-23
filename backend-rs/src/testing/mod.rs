@@ -348,6 +348,13 @@ impl TestApp {
         Self::builder().with_admin().spawn().await
     }
 
+    /// A second instance on the same database, sharing nothing in memory with the first.
+    pub fn other_instance(&self) -> AppState {
+        let state = &self.state;
+        AppState::new(state.config.clone(), state.db.clone(), self.clock.clone())
+            .expect("a second instance")
+    }
+
     /// A client without cookies.
     pub fn client(&self) -> Client {
         Client::new(&self.base_url)
