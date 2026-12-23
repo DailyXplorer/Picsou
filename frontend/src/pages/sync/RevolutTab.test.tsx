@@ -216,6 +216,24 @@ describe('RevolutTab', () => {
     expect(screen.getByRole('button', { name: 'sync.revolut.forget' })).toBeInTheDocument()
   })
 
+  it('leaves only the sign-in after a sync finds no session on this computer', async () => {
+    const refused = { running: false, done: true, error: 'No usable session', errorCode: 'LOCAL_SESSION_MISSING', discovered: [] }
+    let expired: true | undefined
+    apiGet.mockImplementation(async (url: string) => ({
+      data: url === '/revolut/status' ? { ...DISCONNECTED, connected: true, webviewLoginSupported: true, expired } : refused,
+    }))
+    apiPost.mockImplementation(async () => {
+      expired = true
+      return { data: refused }
+    })
+    renderTab()
+    fireEvent.click(await screen.findByRole('button', { name: 'sync.revolut.sync' }))
+
+    expect(await screen.findByText('sync.revolut.errors.localSessionMissing')).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'sync.revolut.sync' })).toBeNull())
+    expect(screen.getByRole('button', { name: 'sync.revolut.webview.reconnect' })).toBeInTheDocument()
+  })
+
   it('polls WebView status on Desktop and auto-confirms discovered accounts', async () => {
     let statusCalls = 0
     apiGet.mockImplementation((url: string) => {
