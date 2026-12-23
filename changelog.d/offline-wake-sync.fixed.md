@@ -1,0 +1,1 @@
+- **The daily bank sync waits for the network.** When the computer woke up or started offline, every bank failed and Picsou waited for the next day. The sync now runs as soon as the connection is back.

@@ -86,7 +86,7 @@ pub fn spawn_schedulers(state: AppState, stop: watch::Receiver<bool>) -> Schedul
             move || {
                 let s = s.clone();
                 async move {
-                    s.jobs.catch_up.tick(Some(&s)).await;
+                    s.jobs.catch_up.tick_with(Some(&s), has_route()).await;
                 }
             },
         ));
@@ -196,6 +196,19 @@ pub fn spawn_schedulers(state: AppState, stop: watch::Receiver<bool>) -> Schedul
     }
 
     SchedulerHandle { tasks }
+}
+
+/// Whether this machine has a way out to the internet. Connecting a UDP socket only asks the system
+/// for a route: nothing is sent, to the bank or to anyone else. The addresses are the ones reserved
+/// for documentation. A route does not prove that a bank answers, but without one none can.
+fn has_route() -> bool {
+    [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")]
+        .into_iter()
+        .any(|(from, to)| {
+            std::net::UdpSocket::bind(from)
+                .and_then(|socket| socket.connect(to))
+                .is_ok()
+        })
 }
 
 async fn wait_for_stop(rx: &mut watch::Receiver<bool>) {
