@@ -522,13 +522,23 @@ flow. Never send an approval request as part of a scheduled check.
 #### Sync all
 
 The Rust [member plan](../../backend-rs/src/sync/member_sync/plan.rs) lists
-sources in dispatch order. The scheduler runs this plan. The dashboard reads
-its manual steps and sign-in codes from `GET /api/sync/plan`. The internal
-retry pass and Finary's two-step import stay outside the batch. The UI skips
-unavailable, busy and interactive rows and calls each eligible manual route
-in that order. Jobs can finish out of order. Each route enforces its own
-member scope, rate limits and approval steps. If the plan fails to load or
-contains duplicates, reload it or use an individual button.
+sources in dispatch order. One round runs it for a member, whoever asks: the
+scheduler, the catch-up after a start, an MCP full sync or the button
+(`POST /api/sync/all`, `backend-rs/src/sync/round.rs`). A request that meets a
+running round joins it. The dialog polls `GET /api/sync/all`, frees each row
+when its step ends and holds no rule of its own about who takes part.
+
+- Enable Banking waits for Revolut, which must own its IBANs first. The other
+  banks do not: a Revolut read can take minutes. Finary runs last, since it maps
+  its accounts onto those the banks imported.
+- A round never signs in where a bank would ask the member to confirm. A remembered
+  Revolut login is only sent again by Revolut's own button.
+- A failed source does not stop the others. Crypto platforms, wallets and Revolut
+  keep no failure their row could read, so the dialog takes theirs from the round.
+- A round lives in memory. It goes on when the dialog closes and ends with the app.
+
+The dialog reads the sign-in codes from `GET /api/sync/plan`. If the plan fails to
+load or contains duplicates, reload it or use an individual button.
 
 Wise, IBKR and SimpleFIN share a stored-connection check. An explicit
 `REAUTH_REQUIRED` status stops scheduled retries. A temporary error leaves the

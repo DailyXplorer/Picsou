@@ -476,6 +476,114 @@ async fn a_failing_history_sweep_never_fails_the_sync() {
     );
 }
 
+/// Holds Revolut until told, like a bank whose page takes minutes.
+struct SlowRevolut {
+    banks: RecordingSidecars,
+    ready: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl SidecarSources for SlowRevolut {
+    async fn resync_connector(
+        &self,
+        state: &AppState,
+        connector: member_sync::Connector,
+        member_id: i64,
+    ) -> SourceSyncResult {
+        if connector == member_sync::Connector::Revolut {
+            self.ready.notified().await;
+        }
+        self.banks
+            .resync_connector(state, connector, member_id)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn sync_all_joins_the_daily_round_and_shows_the_banks_already_read() {
+    let app = TestApp::with_admin().await;
+    let sidecars = Arc::new(SlowRevolut {
+        banks: RecordingSidecars::new(),
+        ready: tokio::sync::Notify::new(),
+    });
+    app.state.sync.set_sidecars(sidecars.clone());
+    let mid = member_id(&app).await;
+    let client = app.login_admin().await;
+    let progress = async || client.get("/api/sync/all").send().await.json();
+    assert_eq!(progress().await, json!(null));
+
+    let state = app.state.clone();
+    let daily = tokio::spawn(async move { member_sync::resync_scheduled(&state, mid).await });
+    let started = client.post("/api/sync/all").send().await;
+    assert_eq!(started.status, 202, "{}", started.text());
+    assert_eq!(started.json()["running"], true);
+
+    let outcome = |round: &serde_json::Value, source: &str| -> Vec<serde_json::Value> {
+        let steps = round["steps"].as_array().unwrap().iter();
+        steps
+            .filter(|step| step["source"] == source)
+            .map(|step| step["outcome"].clone())
+            .collect()
+    };
+    let mut round = progress().await;
+    for _ in 0..200 {
+        if outcome(&round, "louve") != [json!(null)] {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        round = progress().await;
+    }
+    // The other banks did not wait. Enable Banking does: Revolut has to own its IBANs first.
+    assert_eq!(outcome(&round, "sofidy"), [json!("SYNCED")]);
+    assert_eq!(outcome(&round, "louve"), [json!("SKIPPED_NOT_CONNECTED")]);
+    assert_eq!(outcome(&round, "revolut"), [json!(null)]);
+    assert_eq!(
+        outcome(&round, "enable-banking"),
+        [json!(null), json!(null)]
+    );
+    assert_eq!(round["running"], true);
+
+    app.create_member("bob", "password-1234").await;
+    let bob = app.login("bob", "password-1234").await;
+    assert_eq!(
+        bob.get("/api/sync/all").send().await.json(),
+        json!(null),
+        "another member's round stays private"
+    );
+
+    sidecars.ready.notify_one();
+    let results = daily.await.unwrap();
+    let sources: Vec<&str> = results.iter().map(|r| r.source.as_str()).collect();
+    assert_eq!(sources, CANONICAL_ORDER);
+    let calls = sidecars.banks.calls();
+    let asked: HashSet<_> = calls.iter().collect();
+    assert_eq!(
+        asked.len(),
+        calls.len(),
+        "a bank was asked twice: {calls:?}"
+    );
+    let round = progress().await;
+    assert_eq!(round["running"], false);
+    let steps = round["steps"].as_array().unwrap();
+    assert!(steps.iter().all(|step| step["outcome"].is_string()));
+
+    // Once it ended, the next click starts a new one.
+    sidecars.ready.notify_one();
+    assert_eq!(client.post("/api/sync/all").send().await.status, 202);
+    member_sync::resync_scheduled(&app.state, mid).await;
+    assert_eq!(sidecars.banks.calls().len(), 2 * calls.len());
+}
+
+#[tokio::test]
+async fn sync_all_has_its_own_limit() {
+    let app = TestApp::with_admin().await;
+    let client = app.login_admin().await;
+    for _ in 0..5 {
+        assert_eq!(client.post("/api/sync/all").send().await.status, 202);
+    }
+    assert_eq!(client.post("/api/sync/all").send().await.status, 429);
+}
+
 #[tokio::test]
 async fn manual_sync_uses_the_schedule_and_its_reauthentication_policy() {
     let app = TestApp::with_admin().await;

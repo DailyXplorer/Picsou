@@ -117,7 +117,7 @@
 | 2026-12-21 | [Run the SQLite app with optional bank services](./decisions/2026-12-21-single-container.md) | Active |
 | 2026-12-22 | [Keep sync history per member](./decisions/2026-12-22-sync-history.md) | Proposed |
 | 2026-12-23 | [Sum up each connection for 200 days](./decisions/2026-12-23-connection-continuity.md) | Proposed |
-| 2026-12-23 | [Join the sync already running for a connection](./decisions/2026-12-23-one-sync-per-connection.md) | Proposed |
+| 2026-12-23 | [Join the sync already running](./decisions/2026-12-23-one-sync-per-connection.md) | Proposed |
 
 ## Feature notes
 

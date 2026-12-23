@@ -1274,7 +1274,7 @@ pub async fn resync_reporting(state: &AppState, member_id: i64) -> SourceSyncRes
     let sync = async move { resync_session(&app, member_id, session).await };
     let flights = &state.sync.flights;
     flights
-        .join(Connector::Revolut.into(), member_id, 0, sync)
+        .join(Connector::Revolut.id(), member_id, 0, sync)
         .await
 }
 

@@ -221,7 +221,7 @@ pub async fn sync(state: &AppState, session_id: i64, member_id: i64) -> AppResul
     let sync = async move { sync_session(&app, session_id, member_id).await };
     let flights = &state.sync.flights;
     flights
-        .join(Source::Exchanges, member_id, session_id, sync)
+        .join(Source::Exchanges.id(), member_id, session_id, sync)
         .await
 }
 

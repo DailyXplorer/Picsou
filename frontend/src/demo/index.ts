@@ -1537,6 +1537,13 @@ let demoFailedConnectionShown = DEMO_EVERYTHING
 handlers.set(key('GET', '/sync/plan'), () =>
   [...BANK_CONNECTOR_IDS, 'ibkr', 'simplefin', 'wise', 'yomoni', 'louve', 'crypto-exchanges', 'wallets']
     .map(source => ({ source, signInCodes: ['SESSION_EXPIRED'] })))
+let demoRound: { running: boolean, startedAt: string, steps: { source: string, outcome: string }[] } | null = null
+handlers.set(key('GET', '/sync/all'), () => demoRound)
+handlers.set(key('POST', '/sync/all'), () => demoRound = {
+  running: false,
+  startedAt: new Date().toISOString(),
+  steps: ['enable-banking', 'crypto-exchanges', 'wallets'].map(source => ({ source, outcome: 'SYNCED' })),
+})
 let demoHistoryShown = DEMO_EVERYTHING
 handlers.set(key('GET', '/sync/history'), () => demoHistoryShown ? everything.syncHistory : [])
 handlers.set(key('GET', '/sync/continuity'), () => demoHistoryShown ? everything.syncContinuity : [])

@@ -9,6 +9,7 @@ pub(crate) mod history;
 pub mod ibkr;
 pub mod louve;
 pub mod member_sync;
+pub mod round;
 pub mod simplefin;
 pub mod wallets;
 pub mod wise;
@@ -23,6 +24,8 @@ use crate::routes::Routes;
 pub fn register(routes: &mut Routes) {
     routes
         .get("/api/sync/plan", member_sync::manual_plan)
+        .get("/api/sync/all", round::progress)
+        .post("/api/sync/all", round::start)
         .get("/api/sync/history", history::list)
         .delete("/api/sync/history", history::clear)
         .get("/api/sync/continuity", continuity::report);
@@ -43,6 +46,7 @@ pub struct SyncHooks {
     /// Track T6 replaces it with the bank sidecars' resyncReporting.
     sidecars: RwLock<Arc<dyn member_sync::SidecarSources>>,
     pub flights: flight::Flights,
+    pub rounds: round::Rounds,
     pub finary: finary::Hooks,
     pub exchanges: exchanges::Hooks,
     pub ibkr: ibkr::Hooks,
@@ -59,6 +63,7 @@ impl SyncHooks {
         Self {
             sidecars: RwLock::new(Arc::new(member_sync::NoSidecarSessions)),
             flights: flight::Flights::default(),
+            rounds: round::Rounds::default(),
             finary: finary::Hooks::new(),
             exchanges: exchanges::Hooks::new(),
             ibkr: ibkr::Hooks::default(),

@@ -130,12 +130,28 @@ const observedBank = z.object({
   connections: observedConnection.array(),
 })
 
+/** One run of the server over every connection. Null when there was none since Picsou started. */
+const syncRound = z.object({
+  running: z.boolean(),
+  startedAt: instant,
+  /** Enable Banking has two: its consents, then those that had failed before. */
+  steps: z.object({
+    source: z.string(),
+    /** Absent until the step ends. */
+    outcome: z.enum(['SYNCED', 'QUEUED', 'SKIPPED_NOT_CONNECTED', 'NEEDS_REAUTH', 'FAILED', 'SKIPPED']).optional(),
+  }).array(),
+}).nullable()
+
+export type SyncRound = z.infer<typeof syncRound>
 export type ObservedConnection = z.infer<typeof observedConnection>
 export type ObservedBank = z.infer<typeof observedBank>
 
 export const bankSyncApi = {
   plan: () => api.get<unknown>('/sync/plan', { skipGlobalErrorRedirect: true })
     .then(r => manualPlan.parse(r.data)),
+  round: () => api.get<unknown>('/sync/all', { skipGlobalErrorRedirect: true })
+    .then(r => syncRound.parse(r.data)),
+  startRound: () => api.post<unknown>('/sync/all').then(r => syncRound.parse(r.data)),
   history: () => api.get<unknown>('/sync/history', { skipGlobalErrorRedirect: true })
     .then(r => historyEntry.array().parse(r.data)),
   continuity: () => api.get<unknown>('/sync/continuity', { skipGlobalErrorRedirect: true })

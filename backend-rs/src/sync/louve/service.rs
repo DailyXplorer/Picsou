@@ -263,7 +263,7 @@ pub async fn sync(state: &AppState, member_id: i64) -> LouveResult<ConnectionSta
     let app = state.clone();
     let sync = async move { sync_grant(&app, run).await };
     let flights = &state.sync.flights;
-    flights.join(Source::Louve, member_id, 0, sync).await
+    flights.join(Source::Louve.id(), member_id, 0, sync).await
 }
 
 async fn sync_grant(state: &AppState, run: Run) -> LouveResult<ConnectionStatusResponse> {

@@ -59,6 +59,8 @@ function mockStatusEndpoints(exchanges: unknown[] = [], sidecars?: Map<string, u
           'revolut', 'enable-banking', 'trade-republic', ...Object.values(SIDECAR_PROVIDER_TO_CONNECTOR_ID),
           'ibkr', 'wise', 'yomoni', 'simplefin', 'louve', 'degiro', 'wallets', 'crypto-exchanges',
         ].map(source => ({ source, signInCodes: ['SESSION_EXPIRED', 'INVALID_SESSION_STATE'] })) })
+      case '/sync/all':
+        return Promise.resolve({ data: round })
       case '/sync/status':
         return Promise.resolve({ data: banksFixture })
       case '/crypto/exchange/status':
@@ -112,6 +114,20 @@ function mockStatusEndpoints(exchanges: unknown[] = [], sidecars?: Map<string, u
       default:
         return Promise.reject(new Error(`Unexpected GET ${url}`))
     }
+  })
+}
+
+/** The server's run over every connection, as the last poll answers it. */
+type Round = { running: boolean, startedAt: string, steps: { source: string, outcome?: string }[] }
+let round: Round | null = null
+const runningRound = (...sources: string[]): Round =>
+  ({ running: true, startedAt: '2026-09-01T08:00:00Z', steps: sources.map(source => ({ source })) })
+/** "Sync all" starts a round on the server; every other POST answers `other`. */
+function acceptRound(started: Round, other?: unknown) {
+  apiPost.mockImplementation((url: string) => {
+    if (url !== '/sync/all') return Promise.resolve({ data: other })
+    round = started
+    return Promise.resolve({ data: started })
   })
 }
 
@@ -235,6 +251,7 @@ const SCPI_ACCOUNT = {
 
 /** Resets the per-test fixtures to "only Trade Republic exists". */
 function resetFixtures() {
+  round = null
   banksFixture = []
   amundiStatus = AMUNDI_INACTIVE
   simplefinStatus = SIMPLEFIN_DISCONNECTED
@@ -751,16 +768,16 @@ describe('SyncAllModal session providers', () => {
     const failed = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'FAILED', webviewLoginSupported: true,
       lastSyncError: 'UPSTREAM_UNAVAILABLE' }
     mockStatusEndpoints([], new Map([['/bnp/status', failed]]))
-    apiPost.mockResolvedValue({ data: { ...failed, syncStatus: 'QUEUED' } })
+    acceptRound(runningRound('bnp'))
     renderModal()
     await screen.findByText('BNP Paribas / Hello bank!')
     fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/bnp/sync'))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
     expect(apiPost).toHaveBeenCalledTimes(1)
     expect(navigate).not.toHaveBeenCalled()
   })
 
-  it('uses the server plan for order, inclusion and sign-in policy', async () => {
+  it('leaves the order and the rules of a batch to the server, in one request', async () => {
     const active = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
     const plan = [
       { source: 'bnp', signInCodes: [] },
@@ -771,15 +788,42 @@ describe('SyncAllModal session providers', () => {
       ['/sync/plan', plan], ['/amundi/status', active], ['/bnp/status', active], ['/lbp/status', active],
       ['/cic/status', { ...active, syncStatus: 'FAILED', lastSyncError: 'INVALID_CREDENTIALS' }],
     ]))
-    apiPost.mockResolvedValue({ data: active })
+    acceptRound(runningRound('bnp', 'amundi', 'cic'))
     renderModal()
-    await screen.findByText('BNP Paribas / Hello bank!')
-    await screen.findByText('Amundi')
-    await screen.findByText('La Banque Postale')
+    const rowOf = async (name: string) => within((await screen.findByText(name)).closest('li') as HTMLElement)
+    const [bnp, cic, lbp] = [await rowOf('BNP Paribas / Hello bank!'), await rowOf('CIC / Crédit Mutuel (livrets)'),
+      await rowOf('La Banque Postale')]
     fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(2))
-    expect(apiPost.mock.calls.map(([url]) => url)).toEqual(['/bnp/sync', '/amundi/sync'])
+    await waitFor(() => expect(bnp.getByRole('button')).toHaveAttribute('aria-busy', 'true'))
+    expect(apiPost.mock.calls).toEqual([['/sync/all']])
+    // The plan says CIC needs its member, so its button stays free; La Banque Postale is not in it.
+    expect(cic.getByRole('button', { name: 'sync.all.reconnect' })).not.toHaveAttribute('aria-disabled')
+    expect(lbp.getByRole('button')).not.toHaveAttribute('aria-disabled')
     expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('marks only the wallet a round could not read', async () => {
+    const wallet = (id: number, label: string, lastSyncedAt: string) =>
+      ({ id, chain: 'BITCOIN', address: 'bc1qexample0000000000', label, lastSyncedAt })
+    mockStatusEndpoints([], new Map<string, unknown>([['/crypto/wallet', [
+      wallet(1, 'Old wallet', '2026-08-31T08:00:00Z'), wallet(2, 'Fresh wallet', '2026-09-01T08:00:05Z'),
+    ]]]))
+    round = { ...runningRound(), running: false, steps: [{ source: 'wallets', outcome: 'FAILED' }] }
+    renderModal()
+    const row = async (name: string) => within((await screen.findByText(name)).closest('li') as HTMLElement)
+    expect(await (await row('Old wallet')).findByText('sync.connectionStatus.FAILED')).toBeInTheDocument()
+    expect((await row('Fresh wallet')).queryByText('sync.connectionStatus.FAILED')).not.toBeInTheDocument()
+  })
+
+  it('says why a batch did not start and leaves the button free', async () => {
+    amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
+    apiPost.mockRejectedValue({ response: { status: 429, data: { detail: 'Too many syncs.' } } })
+    renderModal()
+    await screen.findByText('Amundi')
+    const button = screen.getByRole('button', { name: /sync\.all\.syncAll/ })
+    fireEvent.click(button)
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(button).not.toHaveAttribute('aria-disabled')
   })
 
   it('rejects duplicate plan entries and can reload the plan without contacting a bank', async () => {
@@ -795,19 +839,32 @@ describe('SyncAllModal session providers', () => {
     expect(apiPost).not.toHaveBeenCalled()
   })
 
-  it('syncs each registered sidecar once and releases every row after a batch', async () => {
+  it('frees each row as the server ends its step, then refreshes the accounts', async () => {
     const ids = Object.values(SIDECAR_PROVIDER_TO_CONNECTOR_ID)
     const active = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
     mockStatusEndpoints([], new Map(ids.map(id => [`/${id}/status`, active])))
-    apiPost.mockResolvedValue({ data: active })
+    const started = runningRound(...ids)
+    acceptRound(started)
     renderModal()
 
     const rows = () => screen.getAllByRole('button', { name: 'sync.all.syncOne' })
+    const busy = () => rows().filter(button => button.getAttribute('aria-busy') === 'true').length
+    const calls = (path: string) => apiGet.mock.calls.filter(([url]) => url === path).length
     await waitFor(() => expect(rows()).toHaveLength(ids.length))
     fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(ids.length))
-    for (const id of ids) expect(apiPost).toHaveBeenCalledWith(`/${id}/sync`)
-    await waitFor(() => rows().forEach(button => expect(button).not.toHaveAttribute('aria-disabled')))
+    await waitFor(() => expect(busy()).toBe(ids.length))
+
+    const [ended, waiting] = [`/${ids[0]}/status`, `/${ids[1]}/status`]
+    const before = [calls(ended), calls(waiting), calls('/accounts')]
+    round = { ...started, steps: started.steps.map((step, i) => i === 0 ? { ...step, outcome: 'SYNCED' } : step) }
+    await waitFor(() => expect(busy()).toBe(ids.length - 1), { timeout: 4_000 })
+    await waitFor(() => expect(calls(ended)).toBe(before[0] + 1))
+    expect([calls(waiting), calls('/accounts')]).toEqual(before.slice(1))
+
+    round = { ...started, running: false, steps: started.steps.map(step => ({ ...step, outcome: 'SYNCED' })) }
+    await waitFor(() => expect(busy()).toBe(0), { timeout: 4_000 })
+    await waitFor(() => expect(calls('/accounts')).toBe(before[2] + 1))
+    expect(apiPost.mock.calls).toEqual([['/sync/all']])
     expect(navigate).not.toHaveBeenCalled()
   })
 
@@ -1086,11 +1143,11 @@ describe('SyncAllModal session providers', () => {
     expect(screen.queryByText('Banque Populaire')).not.toBeInTheDocument()
   })
 
-  /** The backend refuses a dead CE session (`SESSION_EXPIRED`), so the batch must skip the row. */
+  /** The server skips a dead CE session, so its row keeps a free button to sign in again. */
   it("leaves an expired Caisse d'Epargne row out of \"Sync all\"", async () => {
     amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'IDLE' }
     accountsFixture = [AMUNDI_ACCOUNT, CAISSE_EPARGNE_ACCOUNT]
-    apiPost.mockResolvedValue({ data: amundiStatus })
+    acceptRound(runningRound('amundi', 'caisse-epargne'))
     const onOpenChange = vi.fn()
     renderModal(onOpenChange)
 
@@ -1099,8 +1156,9 @@ describe('SyncAllModal session providers', () => {
     await waitFor(() => expect(button).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(button)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    expect(apiPost).not.toHaveBeenCalledWith('/caisse-epargne/sync')
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    const row = within(screen.getByText("Caisse d'Epargne").closest('li') as HTMLElement)
+    expect(row.getByRole('button')).not.toHaveAttribute('aria-disabled')
     expect(navigate).not.toHaveBeenCalled()
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
   })
@@ -1119,16 +1177,16 @@ describe('SyncAllModal session providers', () => {
   it('includes a live Crédit Mutuel / CIC Épargne Salariale session in "Sync all"', async () => {
     cmesStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
     amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
-    apiPost.mockResolvedValue({ data: cmesStatus })
+    acceptRound(runningRound('cmes', 'amundi'))
     renderModal()
 
-    await screen.findByText('Crédit Mutuel / CIC Épargne Salariale')
+    const row = within((await screen.findByText('Crédit Mutuel / CIC Épargne Salariale')).closest('li') as HTMLElement)
     await screen.findByText('Amundi')
     const syncAll = screen.getByRole('button', { name: /sync\.all\.syncAll/ })
     await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(syncAll)
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/cmes/sync'))
-    expect(apiPost).toHaveBeenCalledWith('/amundi/sync')
+    await waitFor(() => expect(row.getByRole('button')).toHaveAttribute('aria-busy', 'true'))
+    expect(apiPost.mock.calls).toEqual([['/sync/all']])
   })
 
   /** A first sync that expired before importing anything leaves a session but no account. */
@@ -1370,6 +1428,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     accountsFixture = [TR_ACCOUNT, AMUNDI_ACCOUNT, REVOLUT_ACCOUNT]
     mockStatusEndpoints()
     apiPost.mockImplementation((url: string) => {
+      if (url === '/sync/all') return Promise.resolve({ data: round = runningRound('revolut', 'amundi') })
       if (url === '/revolut/sync') return Promise.resolve({ data: REVOLUT_RUNNING })
       if (url === '/revolut/sync/confirm') return Promise.resolve({ data: undefined })
       return Promise.resolve({ data: amundiStatus })
@@ -1390,10 +1449,21 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
 
     await clickSyncAll(onOpenChange)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync', {}))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    // A batch reads the saved session. Only the row's own button may send the login again.
+    expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync', expect.anything())
     expect(navigate).not.toHaveBeenCalled()
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
+  })
+
+  it('says so when the batch found the Revolut session expired', async () => {
+    revolutStatus = REVOLUT_REMEMBERED
+    round = { ...runningRound(), running: false, steps: [{ source: 'revolut', outcome: 'NEEDS_REAUTH' }] }
+    renderModal()
+
+    const row = within((await screen.findByText('Revolut')).closest('li') as HTMLElement)
+    expect(await row.findByText('sync.all.sessionExpired')).toBeInTheDocument()
+    expect(row.getByRole('button', { name: 'sync.all.syncOne' })).not.toHaveAttribute('aria-disabled')
   })
 
   it('never navigates nor closes the modal when Revolut has no remembered session', async () => {
@@ -1402,7 +1472,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
 
     await clickSyncAll(onOpenChange)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
     expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync', expect.anything())
     expect(navigate).not.toHaveBeenCalled()
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
@@ -1573,7 +1643,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     expect(navigate).not.toHaveBeenCalled()
   })
 
-  it('treats a connected Desktop WebView Revolut session as ready and syncs it with "Sync all"', async () => {
+  it('treats a connected Desktop WebView Revolut session as ready and syncs it in place', async () => {
     revolutStatus = {
       connected: true,
       remembered: false,
@@ -1589,11 +1659,8 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     expect(within(row).getByRole('button', { name: 'sync.all.syncOne' })).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: 'sync.all.whyManual' })).toBeNull()
 
-    const syncAll = screen.getByRole('button', { name: /sync\.all\.syncAll/ })
-    await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
-    fireEvent.click(syncAll)
+    fireEvent.click(within(row).getByRole('button', { name: 'sync.all.syncOne' }))
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync', {}))
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync/confirm', {
       selectedExternalIds: ['acc-1', 'acc-2'],
@@ -1623,7 +1690,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(syncAll)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
     expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync', expect.anything())
 
     fireEvent.click(within(row).getByRole('button', { name: 'sync.all.openRevolut' }))
@@ -1654,7 +1721,7 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(syncAll)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
     expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync', expect.anything())
 
     fireEvent.click(within(row).getByRole('button', { name: 'sync.all.openRevolut' }))
@@ -1701,15 +1768,17 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
       { ...NO_ACCOUNTS_BANK, status: 'EXPIRED', errorCode: null },
       { ...NO_ACCOUNTS_BANK, id: 12, institutionName: 'Bank B', status: 'LINKED', errorCode: null },
     ]
-    apiPost.mockResolvedValue({ data: [] })
+    acceptRound(runningRound('enable-banking', 'enable-banking'))
     renderModal()
     const row = within((await screen.findByText('Test Bank')).closest('li') as HTMLElement)
     expect(row.getByText('sync.connectionStatus.EXPIRED')).toBeInTheDocument()
     expect(row.getAllByRole('button')).toHaveLength(1)
     expect(row.getByRole('button', { name: 'sync.banks.reconnect' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /sync\.all\.syncAll/ }))
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/12/retry'))
-    expect(apiPost).not.toHaveBeenCalledWith('/sync/11/retry')
+    const other = within(screen.getByText('Bank B').closest('li') as HTMLElement)
+    await waitFor(() => expect(other.getByRole('button')).toHaveAttribute('aria-busy', 'true'))
+    expect(row.getByRole('button')).not.toHaveAttribute('aria-disabled')
+    expect(apiPost.mock.calls).toEqual([['/sync/all']])
   })
 
   it('renders NO_ACCOUNTS with Reconnect only and excludes it from "Sync all"', async () => {
@@ -1731,7 +1800,7 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
   it('skips a NO_ACCOUNTS bank row during "Sync all" while syncing active rows', async () => {
     banksFixture = [NO_ACCOUNTS_BANK]
     amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'IDLE' }
-    apiPost.mockResolvedValue({ data: amundiStatus })
+    acceptRound(runningRound('enable-banking', 'enable-banking', 'amundi'))
     renderModal()
 
     await screen.findByText('Test Bank')
@@ -1740,8 +1809,9 @@ describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
     await waitFor(() => expect(syncAll).not.toHaveAttribute('aria-disabled'))
     fireEvent.click(syncAll)
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
-    expect(apiPost).not.toHaveBeenCalledWith('/sync/11/retry')
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/all'))
+    const row = within(screen.getByText('Test Bank').closest('li') as HTMLElement)
+    expect(row.getByRole('button', { name: 'sync.banks.reconnect' })).not.toHaveAttribute('aria-disabled')
   })
 
   it('switches to reconnect when the provider revokes consent during a sync', async () => {

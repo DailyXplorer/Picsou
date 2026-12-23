@@ -12,6 +12,7 @@ use std::panic::AssertUnwindSafe;
 use async_trait::async_trait;
 use futures::FutureExt;
 
+use super::flight::Flight;
 use super::{enable_banking, exchanges, finary, ibkr, louve, simplefin, wallets, wise, yomoni};
 use crate::AppState;
 use crate::ledger::reconstruct;
@@ -136,9 +137,21 @@ where
     }
 }
 
-/// Scheduled and full member syncs share the same sources and post-import work.
+/// Every source of the member, joining the round already running if there is one.
 pub async fn resync_scheduled(state: &AppState, member_id: i64) -> Vec<SourceSyncResult> {
-    resync_scope(state, member_id, Scope::Full).await
+    round(state, member_id).await
+}
+
+pub(crate) fn round(state: &AppState, member_id: i64) -> Flight<Vec<SourceSyncResult>> {
+    let app = state.clone();
+    let run = async move {
+        let running = app.sync.rounds.begin(member_id, app.clock.now());
+        run_plan(&app, member_id, |_, _| true, &|rank, status| {
+            running.done(rank, status)
+        })
+        .await
+    };
+    state.sync.flights.join("all", member_id, 0, run)
 }
 
 pub(crate) async fn resync_scope(
@@ -146,10 +159,10 @@ pub(crate) async fn resync_scope(
     member_id: i64,
     scope: Scope,
 ) -> Vec<SourceSyncResult> {
-    run_plan(state, member_id, |_, group| {
-        scope == Scope::Full || scope == group
-    })
-    .await
+    if scope == Scope::Full {
+        return round(state, member_id).await;
+    }
+    run_plan(state, member_id, |_, group| scope == group, &|_, _| ()).await
 }
 
 /// Explicit picks follow the same order, ignoring unknown ids.
@@ -158,24 +171,69 @@ pub async fn resync_for_user(
     member_id: i64,
     sources: Option<&HashSet<String>>,
 ) -> Vec<SourceSyncResult> {
-    run_plan(state, member_id, |source, _| {
-        sources.is_none_or(|s| s.contains(source.id()))
-    })
-    .await
+    let picked = |source: Source, _| sources.is_none_or(|s| s.contains(source.id()));
+    run_plan(state, member_id, picked, &|_, _| ()).await
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Lane {
+    /// Revolut must own its IBANs before Enable Banking matches them.
+    Revolut,
+    /// No reason to wait for Revolut, whose read can take minutes.
+    Others,
+    /// Finary maps its accounts onto those the banks imported.
+    Last,
+}
+
+const fn lane(source: Source) -> Lane {
+    match source {
+        Source::Direct(Connector::Revolut) | Source::EnableBanking | Source::EnableBankingRetry => {
+            Lane::Revolut
+        }
+        Source::Finary => Lane::Last,
+        _ => Lane::Others,
+    }
+}
+
+/// Runs the chosen steps and gives their results in plan order. `done` hears of each one as it
+/// ends, with its place in the plan.
 async fn run_plan(
     state: &AppState,
     member_id: i64,
     includes: impl Fn(Source, Scope) -> bool,
+    done: &(dyn Fn(usize, SyncStatus) + Sync),
 ) -> Vec<SourceSyncResult> {
+    let steps: Vec<(usize, Source)> = PLAN
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(source, group))| includes(source, group))
+        .map(|(rank, &(source, _))| (rank, source))
+        .collect();
+    let run = |lane| run_lane(state, member_id, &steps, lane, done);
+    let (mut results, others) = tokio::join!(run(Lane::Revolut), run(Lane::Others));
+    results.extend(others);
+    results.extend(run(Lane::Last).await);
+    results.sort_by_key(|&(rank, _)| rank);
+    let results: Vec<_> = results.into_iter().map(|(_, result)| result).collect();
+    after_import(state, member_id, &results).await;
+    results
+}
+
+async fn run_lane(
+    state: &AppState,
+    member_id: i64,
+    steps: &[(usize, Source)],
+    wanted: Lane,
+    done: &(dyn Fn(usize, SyncStatus) + Sync),
+) -> Vec<(usize, SourceSyncResult)> {
     let mut results = Vec::new();
-    for &(source, group) in PLAN {
-        if includes(source, group) {
-            results.push(execute_source(state, source, member_id).await);
+    for &(rank, source) in steps {
+        if lane(source) == wanted {
+            let result = execute_source(state, source, member_id).await;
+            done(rank, result.status);
+            results.push((rank, result));
         }
     }
-    after_import(state, member_id, &results).await;
     results
 }
 

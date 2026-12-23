@@ -487,7 +487,7 @@ async fn refresh(state: &AppState, member_id: i64, stored: DegiroSession) -> App
     let sync = async move { read_and_import(&app, member_id, stored).await };
     let flights = &state.sync.flights;
     flights
-        .join(Connector::Degiro.into(), member_id, 0, sync)
+        .join(Connector::Degiro.id(), member_id, 0, sync)
         .await
 }
 

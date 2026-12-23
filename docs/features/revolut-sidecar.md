@@ -58,10 +58,10 @@ the sidecar's `/progress` and relays phase/countdown/count — and once discover
 **confirms** which accounts to import via `POST /api/revolut/sync/confirm`. Both flows are **additive**:
 - **Add account** offers only not-yet-imported accounts and confirms with `voluntary:true` (re-adding a
   trash-deleted account resurrects it).
-- **Sync tab / Sync-all** is automatic: it refreshes imported accounts and auto-adds new pockets, confirming
+- **Sync tab / Revolut's row in the Sync dialog** is automatic: it refreshes imported accounts and auto-adds new pockets, confirming
   with `voluntary:false` (a trash-deleted account is NOT resurrected). Deletion happens only via the trash
-  icon — never by deselecting. The unattended scheduler still uses the synchronous `sync(...)` path
-  with `allowLogin=false`, so it never waits for a phone approval when no user is present.
+  icon — never by deselecting. The scheduler and "Sync all" use the synchronous `sync(...)` path
+  with `allowLogin=false`, so they never wait for a phone approval.
 
 Auth (established by live recon): the retail API needs the httpOnly session cookie (kept in the
 Camoufox profile) **plus** header `x-device-id` (= the JS-readable `revo_device_id` cookie) +
@@ -260,7 +260,8 @@ and while polling for approval; shared app initialization does not replace it.
   `types/api.ts`, `components/shared/AddAccountModal.tsx` (RevolutWizard), `components/sync/SyncAllModal.tsx`.
 - `SyncAllModal` syncs a remembered Revolut session in place (discover → auto-confirm all discovered
   accounts with `remember=true`, `voluntary=false`, so the stored credentials survive and deleted accounts
-  stay deleted). Without remembered credentials the row button opens the Revolut tab. "Sync all" never navigates.
+  stay deleted). Without remembered credentials the row button opens the Revolut tab. "Sync all" runs on the
+  server and reads the saved session only: when it expired, the row says so and its own button signs in.
 - The in-place discovery/confirm flow is owned by the dashboard modal. Closing the modal keeps
   its component mounted, but navigating away from the dashboard unmounts it: discovery may
   finish on the server without the client sending confirm, so no accounts are imported by

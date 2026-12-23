@@ -49,6 +49,14 @@ impl From<Connector> for Source {
 }
 
 impl Source {
+    /// Whose connection a step works for: a retry belongs to the bank it retries.
+    pub(crate) const fn connection(self) -> Self {
+        match self {
+            Self::EnableBankingRetry => Self::EnableBanking,
+            source => source,
+        }
+    }
+
     pub(crate) const fn id(self) -> &'static str {
         match self {
             Self::Direct(connector) => connector.id(),

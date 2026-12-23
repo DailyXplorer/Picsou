@@ -348,7 +348,7 @@ async fn one_at_a_time(
     let scoped = connector::with_member_scope(member_id, sync);
     let flights = &state.sync.flights;
     flights
-        .join(Source::EnableBanking, member_id, id, scoped)
+        .join(Source::EnableBanking.id(), member_id, id, scoped)
         .await
 }
 

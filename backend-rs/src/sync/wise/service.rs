@@ -158,7 +158,7 @@ async fn sync_with_connection(
         history::imported(&app, member_id, Source::Wise, result, |e| e.code).await
     };
     let flights = &state.sync.flights;
-    flights.join(Source::Wise, member_id, 0, import).await
+    flights.join(Source::Wise.id(), member_id, 0, import).await
 }
 
 async fn run_import(
